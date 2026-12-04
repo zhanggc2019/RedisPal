@@ -1,4 +1,5 @@
 import { display, identity } from './binary.js'
+import { DEFAULT_KEY_LOAD_LIMIT } from './config.js'
 
 /** Index visible Redis keys by their literal separator, with stable binary identities. */
 export function createKeyTreeIndex(separator) {
@@ -39,11 +40,21 @@ export function createKeyTreeIndex(separator) {
   return { nodes, append }
 }
 
-/** Consume scan pages in order while bounding both visible and buffered keys. */
-export async function scanKeyBatches(state, limit, reset, request, isCurrent, cacheLimit = Infinity) {
+/** Pause at the default threshold and add one configured batch on each later request. */
+export function keyLoadTarget(loaded, pageSize, all) {
+  if (loaded >= DEFAULT_KEY_LOAD_LIMIT) return loaded + pageSize
+  return all ? DEFAULT_KEY_LOAD_LIMIT : Math.min(loaded + pageSize, DEFAULT_KEY_LOAD_LIMIT)
+}
+
+/** Consume scan pages in order and keep overflow for the following load. */
+export async function scanKeyBatches(state, limit, reset, request, isCurrent) {
+  /** Append large replies in slices that fit within the browser's argument limit. */
   function append(keys) {
     state.keyIndex?.append(keys)
-    state.keys.push(...keys)
+    const size = 10000
+    for (let start = 0; start < keys.length; start += size) {
+      state.keys.push(...keys.slice(start, start + size))
+    }
   }
 
   if (reset) {
@@ -51,7 +62,6 @@ export async function scanKeyBatches(state, limit, reset, request, isCurrent, ca
     state.pendingKeys.length = 0
     // A null cursor can resume from the beginning until the first reply arrives.
     state.cursor = null
-    state.truncated = false
     state.seen.clear()
   }
   append(state.pendingKeys.splice(0, limit - state.keys.length))
@@ -64,10 +74,6 @@ export async function scanKeyBatches(state, limit, reset, request, isCurrent, ca
     for (const value of page.keys) {
       const id = identity(value)
       if (state.seen.has(id)) continue
-      if (state.keys.length + next.length + state.pendingKeys.length >= cacheLimit) {
-        state.truncated = true
-        break
-      }
       state.seen.add(id)
       if (next.length < room) next.push(value)
       else state.pendingKeys.push(value)

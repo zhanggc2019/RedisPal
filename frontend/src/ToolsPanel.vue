@@ -2,7 +2,6 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { Activity, Clock3, Download, HardDrive, RefreshCw, Settings, Trash2 } from '@lucide/vue'
 import { call } from './api.js'
-import { MAX_LOADED_KEYS } from './config.js'
 import { asArg, display, download, identity } from './model.js'
 import { pretty } from './formats.js'
 import SlowLogSettings from './SlowLogSettings.vue'
@@ -60,6 +59,7 @@ const memoryTop = ref(1000)
 const stopMemory = ref(false)
 const memoryPartial = ref('')
 const maxMemoryPages = 2000
+const maxMemoryKeys = 50000
 const memoryProgressText = computed(() => {
   const { pages, matched, measured } = memoryProgress.value
   return tr(
@@ -125,7 +125,7 @@ async function memory() {
     for (const key of page.keys) {
       const value = identity(key)
       if (seen.has(value)) continue
-      if (seen.size === MAX_LOADED_KEYS) {
+      if (seen.size === maxMemoryKeys) {
         limitReached = true
         break
       }
@@ -143,7 +143,7 @@ async function memory() {
       progress.measuring = false
     }
     cursor = page.cursor
-  } while (cursor && !stopMemory.value && seen.size < MAX_LOADED_KEYS && progress.pages < maxMemoryPages)
+  } while (cursor && !stopMemory.value && seen.size < maxMemoryKeys && progress.pages < maxMemoryPages)
   memoryPartial.value = stopMemory.value ? 'stopped' : limitReached || cursor ? 'limit' : ''
   raw.value = results.sort((a, b) => b.bytes - a.bytes)
   resultPattern.value = pattern

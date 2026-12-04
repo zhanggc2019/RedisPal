@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { keyLoadTarget } from '../src/keytree.js'
 import { asArg, createKeyTreeIndex, decodeBackup, MAX_BACKUP_BYTES, MAX_BACKUP_ROWS, normalizeConnections, scanKeyBatches, splitCommand } from '../src/model.js'
 
 function scanState(separator = ':') {
@@ -156,13 +157,29 @@ test('caps backup imports by rows and bytes', () => {
   assert.deepEqual(decodeBackup(JSON.stringify({ keys: [{ key: 'a' }] }), Date.now(), rows), [{ key: 'a' }])
 })
 
-test('the key cache retains at most its hard limit even when Redis returns a larger page', async () => {
-  const state = scanState()
-  await scanKeyBatches(state, 2, true, async () => ({ keys: ['a', 'b', 'c', 'd'], cursor: '' }), () => true, 3)
-  assert.deepEqual(state.keys, ['a', 'b'])
-  assert.deepEqual(state.pendingKeys, ['c'])
-  assert.equal(state.seen.size, 3)
-  assert.equal(state.truncated, true)
-  await scanKeyBatches(state, 3, false, async () => assert.fail('no completed scan requests another page'), () => true, 3)
-  assert.deepEqual(state.keys, ['a', 'b', 'c'])
+test('load all stops at 200,000 first while each additional page can exceed it', () => {
+  assert.equal(keyLoadTarget(0, 10000, false), 10000)
+  assert.equal(keyLoadTarget(10000, 10000, true), 200000)
+  assert.equal(keyLoadTarget(199500, 10000, false), 200000)
+  assert.equal(keyLoadTarget(200000, 10000, false), 210000)
+  assert.equal(keyLoadTarget(210000, 10000, false), 220000)
+})
+
+test('keeps overflow from the final Redis page and can load it in multiple batches past 200,000', async () => {
+  const state = { keys: [], pendingKeys: [], seen: new Set(), cursor: '' }
+  const total = 200250
+  const request = async () => ({ keys: Array.from({ length: total }, (_, i) => 'fixture:' + i), cursor: '' })
+  const noRequest = async () => assert.fail('the final Redis page already contains the remaining keys')
+  const current = () => true
+  await scanKeyBatches(state, 10000, true, request, current)
+  await scanKeyBatches(state, keyLoadTarget(state.keys.length, 100, true), false, noRequest, current)
+  assert.equal(state.keys.length, 200000)
+  assert.equal(state.pendingKeys.length, 250)
+  assert.equal(state.cursor, '')
+  for (const expected of [200100, 200200, 200250]) {
+    await scanKeyBatches(state, keyLoadTarget(state.keys.length, 100, false), false, noRequest, current)
+    assert.equal(state.keys.length, expected)
+    assert.equal(state.keys.at(-1), 'fixture:' + (expected - 1))
+  }
+  assert.equal(state.pendingKeys.length, 0)
 })

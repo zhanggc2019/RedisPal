@@ -1,6 +1,7 @@
 import { computed, markRaw, shallowReactive } from 'vue'
-import { MAX_LOADED_KEYS } from './config.js'
-import { createKeyTreeIndex, display, scanKeyBatches } from './model.js'
+import { DEFAULT_KEY_LOAD_LIMIT } from './config.js'
+import { createKeyTreeIndex, keyLoadTarget, scanKeyBatches } from './keytree.js'
+import { display } from './binary.js'
 import { call } from './api.js'
 
 /** Build the tree only when the current connection uses a separator. */
@@ -10,13 +11,16 @@ export function indexKeys(state, separator, keys) {
   state.keyIndex = index
 }
 
-/** Track scan state per connection, retaining only the bounded result and pending page. */
+/** Track each connection's scan cursor and prompt before loading beyond the default threshold. */
 export function useKeyScan({ sessions, connections, session, settings, notify }) {
   const hasMoreKeys = computed(() => {
     const current = session.value
-    return Boolean(current && (current.cursor === null || current.cursor || current.pendingKeys?.length || current.truncated))
+    return Boolean(current && (current.cursor === null || current.cursor || current.pendingKeys?.length))
   })
-  const keyLoadCapped = computed(() => Boolean(session.value?.keys?.length >= MAX_LOADED_KEYS && hasMoreKeys.value))
+  const keyMemoryWarning = computed(() => {
+    const loaded = session.value?.keys?.length ?? 0
+    return loaded > DEFAULT_KEY_LOAD_LIMIT || (loaded === DEFAULT_KEY_LOAD_LIMIT && hasMoreKeys.value)
+  })
 
   /** Abort the live Wails request and invalidate any reply already in flight. */
   function cancelScan(state) {
@@ -28,11 +32,11 @@ export function useKeyScan({ sessions, connections, session, settings, notify })
     void request?.cancel()
   }
 
-  /** Fill the next page or scan to the configured cache limit. */
+  /** Fill the next page or scan to the initial load threshold. */
   async function scan(id, reset = false, all = false) {
     const state = sessions[id]
     if (!state || state.connecting || state.closing || (state.loading && !reset)) return
-    if (!reset && ((state.cursor === '' && !state.pendingKeys.length) || state.keys.length >= MAX_LOADED_KEYS)) return
+    if (!reset && state.cursor === '' && !state.pendingKeys.length) return
     const { separator } = connections.value.find(item => item.id === id)
     if (reset) {
       if (state.scanRequest) cancelScan(state)
@@ -43,7 +47,7 @@ export function useKeyScan({ sessions, connections, session, settings, notify })
     const isCurrent = () => revision === state.revision && sessions[id] === state
     const { db, query, exact } = state
     const pageSize = settings.keyPageSize
-    const limit = all ? MAX_LOADED_KEYS : Math.min((reset ? 0 : state.keys.length) + pageSize, MAX_LOADED_KEYS)
+    const limit = keyLoadTarget(reset ? 0 : state.keys.length, pageSize, all)
     const pattern = exact ? query : (!query ? '*' : /[*?\[\\]/.test(query) ? query : '*' + query + '*')
     state.loading = true
     try {
@@ -51,7 +55,7 @@ export function useKeyScan({ sessions, connections, session, settings, notify })
         const request = call('Scan', id, db, pattern, cursor, exact, pageSize)
         state.scanRequest = request
         return request
-      }, isCurrent, MAX_LOADED_KEYS)
+      }, isCurrent)
     } catch (error) {
       if (isCurrent()) notify(error, true)
     } finally {
@@ -71,5 +75,5 @@ export function useKeyScan({ sessions, connections, session, settings, notify })
     cancelScan(session.value)
   }
 
-  return { hasMoreKeys, keyLoadCapped, scan, stopScan, cancelScan }
+  return { hasMoreKeys, keyMemoryWarning, scan, stopScan, cancelScan }
 }

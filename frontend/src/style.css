@@ -132,9 +132,9 @@ pre, .mono, .tree-key, .key-metadata .ttl-field input { font-family: Consolas, "
 .tree-row input { flex: none; margin-right: 2px; }
 .app .tree-key { flex: 1; min-width: 0; padding: 0 4px; font-size: 12px; font-weight: 500; color: var(--ink); }
 .tree-row.current .tree-key { color: var(--accent-text); }
-.paging { display: flex; flex: none; gap: 5px; padding: 6px 11px; }
+.paging { display: flex; flex: none; flex-wrap: wrap; gap: 5px; padding: 6px 11px; }
 .paging button { flex: 1; min-height: 27px; font-size: 12px; }
-.load-cap { flex: 1; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.key-memory-warning { flex: 0 0 100%; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .sidebar-footer { flex: none; min-height: 37px; display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 2px 11px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
 .sidebar-footer > [role="status"] { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .help-update-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--accent-text); }

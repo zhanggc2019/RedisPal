@@ -8,7 +8,7 @@ import {
 import { Application, call, describeError, desktopCall, Events, secretCall, Window } from './api.js'
 import { asArg, display, download, identity, normalizeConnections } from './model.js'
 import { decodeBackup, MAX_BACKUP_BYTES, restoreBackup } from './backup.js'
-import { DEFAULT_KEY_PAGE_SIZE, KEY_PAGE_SIZES, MAX_BACKUP_MB, MAX_LOADED_KEYS, WORKSPACE_STORAGE_KEY } from './config.js'
+import { DEFAULT_KEY_LOAD_LIMIT, DEFAULT_KEY_PAGE_SIZE, KEY_PAGE_SIZES, MAX_BACKUP_MB, WORKSPACE_STORAGE_KEY } from './config.js'
 import { createKeyedTranslator, createTranslator } from './i18n.js'
 import { normalizeLanguage } from './locale.js'
 import { appearance, normalizePreset } from './theme.js'
@@ -159,7 +159,8 @@ const selectedKeys = computed(() => session.value?.keys.filter(key => session.va
 const recentConnections = computed(() => (Array.isArray(settings.recentConnections) ? settings.recentConnections : [])
   .map(id => connections.value.find(item => item.id === id && !item.temporary)).filter(Boolean))
 const connectingOrClosing = new Set()
-const { hasMoreKeys, keyLoadCapped, scan, stopScan, cancelScan } = useKeyScan({ sessions, connections, session, settings, notify })
+const { hasMoreKeys, keyMemoryWarning, scan, stopScan, cancelScan } = useKeyScan({ sessions, connections, session, settings, notify })
+const keyLoadThreshold = DEFAULT_KEY_LOAD_LIMIT.toLocaleString()
 const { tabs, activeId, focusTabId, active, tabNames, openTab, activateTab, closeTabs, closeTab, removeTabs, databaseTabs, clearTabFocus } =
   useWorkspaceTabs({ connections, selectedId, sessions, tr, confirmDiscard, dismissMenu: () => { context.value = null } })
 const { releaseConfig, availableUpdate, updateFeedback, checkingUpdates, updating, deferredRestart, updatePending, updateTitle, updateAction, checkForUpdate, dismissUpdate, openUpdate } =
@@ -888,17 +889,18 @@ onUnmounted(() => {
             :multi="session.multi" @open="openKey" @toggle="toggleFolder" @check="checkKey" />
           <div v-if="!session.keys.length && !session.loading && !hasMoreKeys" class="empty-side">{{ tr('没有匹配的键', 'No matching keys') }}</div>
         </div>
-        <div v-if="hasMoreKeys || session.loading" class="paging">
+        <div v-if="hasMoreKeys || session.loading || keyMemoryWarning" class="paging">
+          <p v-if="keyMemoryWarning" class="key-memory-warning" role="status">{{ tr(
+            '加载超过 ' + keyLoadThreshold + ' 个键会增加内存占用，可能导致界面卡顿。',
+            'Loading more than ' + keyLoadThreshold + ' keys increases memory usage and may slow the interface.',
+          ) }}</p>
           <template v-if="session.loading">
             <NButton size="small" disabled>{{ tr('正在扫描…', 'Scanning…') }}</NButton>
             <NButton size="small" @click="stopScan">{{ tr('停止加载', 'Stop loading') }}</NButton>
           </template>
-          <template v-else-if="keyLoadCapped">
-            <span class="load-cap">{{ tr('已加载 ' + MAX_LOADED_KEYS.toLocaleString() + ' 个键（上限），请使用搜索缩小范围', 'Loaded ' + MAX_LOADED_KEYS.toLocaleString() + ' keys (limit); narrow the search') }}</span>
-          </template>
-          <template v-else>
+          <template v-else-if="hasMoreKeys">
             <NButton size="small" @click="scan(selectedId)">{{ tr('加载更多', 'Load more') }}</NButton>
-            <NButton size="small" :title="tr('最多加载 ' + MAX_LOADED_KEYS.toLocaleString() + ' 个键', 'Loads at most ' + MAX_LOADED_KEYS.toLocaleString() + ' keys')" @click="scan(selectedId, false, true)">{{ tr('全部加载', 'Load all') }}</NButton>
+            <NButton v-if="!keyMemoryWarning" size="small" :title="tr('先加载至 ' + keyLoadThreshold + ' 个键，之后可继续分批加载', 'Load up to ' + keyLoadThreshold + ' keys first, then continue in batches')" @click="scan(selectedId, false, true)">{{ tr('全部加载', 'Load all') }}</NButton>
           </template>
         </div>
       </template>
