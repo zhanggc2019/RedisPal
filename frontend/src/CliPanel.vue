@@ -1,10 +1,11 @@
 <script setup>
 import { computed, inject, nextTick, onUnmounted, ref } from 'vue'
-import { Eraser, Play, Square, Terminal, Upload } from '@lucide/vue'
+import { Eraser, History, Play, Square, Terminal, Upload } from '@lucide/vue'
 import { call, command } from './api.js'
 import { allCMD } from './commands.js'
 import { pretty } from './formats.js'
-import { display, splitCommand } from './model.js'
+import { display, download, splitCommand } from './model.js'
+import { CLI_HISTORY_LIMIT, privateCommand, safeCliHistory } from './cliHistory.js'
 import PanelHeader from './components/PanelHeader.vue'
 import StatusNotice from './components/StatusNotice.vue'
 
@@ -23,6 +24,9 @@ const fileInput = ref(null)
 const historyKey = 'ardm-cli-history-' + props.connection.id
 const history = ref(readHistory())
 const position = ref(history.value.length)
+const showHistory = ref(false)
+const historyQuery = ref('')
+const historyMatches = computed(() => history.value.filter(line => line.toLowerCase().includes(historyQuery.value.trim().toLowerCase())).slice(-50).reverse())
 const suggestions = computed(() => {
   const prefix = text.value.trim().toUpperCase()
   if (!prefix || prefix.includes(' ')) return []
@@ -38,10 +42,38 @@ let closed = false
 /** Restore recent commands while ignoring invalid storage. */
 function readHistory() {
   try {
-    return JSON.parse(localStorage.getItem(historyKey)) || []
+    const raw = localStorage.getItem(historyKey)
+    const entries = safeCliHistory(raw)
+    if (raw !== null && JSON.stringify(entries) !== raw) storeHistory(entries)
+    return entries
   } catch {
     return []
   }
+}
+
+/** Keep a storage error from interrupting the current Redis command. */
+function storeHistory(entries) {
+  try { localStorage.setItem(historyKey, JSON.stringify(entries)) } catch { /* Keep the live history available. */ }
+}
+
+/** Search the latest history shared by all CLI tabs on this connection. */
+function openHistory() {
+  history.value = readHistory()
+  position.value = history.value.length
+  historyQuery.value = ''
+  showHistory.value = true
+}
+
+/** Copy a previous command into the input without running it. */
+function pickHistory(line) {
+  text.value = line
+  showHistory.value = false
+  nextTick(() => input.value?.focus())
+}
+
+/** Export sanitized lines for this connection without exposing stored secrets. */
+function exportHistory() {
+  download('redis-cli-history.txt', history.value.join('\n') + '\n', 'text/plain')
 }
 
 /** Append output without letting streaming commands grow the terminal indefinitely. */
@@ -86,12 +118,14 @@ async function stop() {
 async function execute(line, record = true) {
   const args = splitCommand(line)
   if (!args.length) return
-  const kind = String(args[0]).toUpperCase()
-  const sensitive = ['AUTH', 'HELLO', 'ACL'].includes(kind)
+  const kind = display(args[0]).toUpperCase()
+  const sensitive = privateCommand(args)
   write('DB ' + db.value + ' › ' + (sensitive ? kind + ' …' : line), 'request')
   if (record && !sensitive) {
-    history.value = [...history.value.filter(old => old !== line), line].slice(-200)
-    localStorage.setItem(historyKey, JSON.stringify(history.value))
+    const merged = new Set([...history.value, ...readHistory()])
+    merged.delete(line)
+    history.value = [...merged, line].slice(-CLI_HISTORY_LIMIT)
+    storeHistory(history.value)
     position.value = history.value.length
   }
   if (kind === 'CLEAR') {
@@ -139,7 +173,10 @@ async function submit() {
 
 /** Navigate through stored CLI commands with the arrow keys, or complete with Tab. */
 function keys(event) {
-  if (event.key === 'Tab' && suggestions.value.length && suggestions.value[0] !== text.value) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r') {
+    event.preventDefault()
+    openHistory()
+  } else if (event.key === 'Tab' && suggestions.value.length && suggestions.value[0] !== text.value) {
     event.preventDefault()
     text.value = suggestions.value[0] + ' '
   } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -190,6 +227,7 @@ onUnmounted(() => {
       <template #title>Redis CLI</template>
       <template #actions>
         <NButton v-if="mode" size="small" @click="stop().catch(error => write(error.message, 'error'))"><Square :size="14" aria-hidden="true" />{{ tr('停止接收', 'Stop feed') }}</NButton>
+        <NButton size="small" aria-keyshortcuts="Control+R" @click="openHistory"><History :size="15" aria-hidden="true" />{{ tr('命令历史', 'Command history') }}</NButton>
         <NButton size="small" :disabled="busy" @click="fileInput.click()"><Upload :size="15" aria-hidden="true" />{{ tr('执行文件', 'Run file') }}</NButton>
         <NButton size="small" @click="entries = []"><Eraser :size="16" aria-hidden="true" />{{ tr('清屏', 'Clear') }}</NButton>
         <input ref="fileInput" type="file" hidden @change="runFile">
@@ -199,7 +237,7 @@ onUnmounted(() => {
       :text="tr('可以运行读取命令。写入命令会被拒绝。', 'You can run read commands. Write commands will be rejected.')" />
     <div class="terminal">
       <div ref="output" class="console-output" role="log" aria-live="polite">
-        <pre v-if="!entries.length" class="console-empty">{{ tr('输入 Redis 命令。使用 ↑ / ↓ 浏览历史，Tab 自动补全。', 'Enter a Redis command. Use ↑ / ↓ for history and Tab to complete.') }}</pre>
+        <pre v-if="!entries.length" class="console-empty">{{ tr('使用 ↑ / ↓ 浏览历史，Ctrl+R 搜索，Tab 补全命令。', 'Use ↑ / ↓ for history, Ctrl+R to search, and Tab to complete.') }}</pre>
         <pre v-for="(entry, i) in entries" :key="i" :class="entry.kind">{{ entry.text }}</pre>
       </div>
       <div v-if="signatures" class="console-help">{{ signatures }}</div>
@@ -211,6 +249,25 @@ onUnmounted(() => {
       </form>
     </div>
   </div>
+  <WorkspaceDialog v-if="showHistory" @close="showHistory = false">
+    <template #default="{ requestClose, titleId }">
+      <section class="modal wide-modal" role="dialog" aria-modal="true" :aria-labelledby="titleId">
+        <header class="modal-header"><h2 :id="titleId">{{ tr('命令历史', 'Command history') }}</h2></header>
+        <div class="modal-body">
+          <NInput v-model:value="historyQuery" :input-props="{ 'aria-label': tr('搜索命令历史', 'Search command history'), autofocus: true }"
+            :placeholder="tr('搜索命令历史', 'Search command history')" @keydown.enter.prevent="historyMatches.length && pickHistory(historyMatches[0])" />
+          <div v-if="historyMatches.length" class="history-results">
+            <NButton v-for="line in historyMatches" :key="line" size="small" quaternary @click="pickHistory(line)"><code>{{ line }}</code></NButton>
+          </div>
+          <p v-else class="muted">{{ tr('没有匹配的命令', 'No matching commands') }}</p>
+        </div>
+        <footer class="modal-footer end">
+          <NButton size="small" :disabled="!history.length" @click="exportHistory">{{ tr('导出历史', 'Export history') }}</NButton>
+          <NButton size="small" @click="requestClose">{{ tr('关闭', 'Close') }}</NButton>
+        </footer>
+      </section>
+    </template>
+  </WorkspaceDialog>
 </template>
 
 <style scoped>
@@ -219,4 +276,7 @@ onUnmounted(() => {
 .cli-panel :deep(.shared-panel-header__eyebrow) { overflow-wrap: anywhere; }
 .cli-panel :deep(.shared-panel-header__actions) { flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .console-help { overflow-wrap: anywhere; }
+.history-results { display: grid; gap: 2px; margin-top: 8px; max-height: 38vh; overflow: auto; }
+.history-results :deep(.n-button) { justify-content: flex-start; overflow: hidden; }
+.history-results code { overflow: hidden; text-overflow: ellipsis; }
 </style>

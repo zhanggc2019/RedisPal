@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { asArg, createKeyTreeIndex, decodeBackup, normalizeConnections, scanKeyBatches, splitCommand } from '../src/model.js'
+import { asArg, createKeyTreeIndex, decodeBackup, MAX_BACKUP_BYTES, MAX_BACKUP_ROWS, normalizeConnections, scanKeyBatches, splitCommand } from '../src/model.js'
 
 function scanState(separator = ':') {
   return { keys: [], pendingKeys: [], seen: new Set(), cursor: '', keyIndex: createKeyTreeIndex(separator) }
@@ -142,4 +142,27 @@ test('accepts Electron exports without losing TLS, SSH, Sentinel or a custom sep
     { key: { hex: 'ff' }, dump: '001122', expiresAt: 2400 },
     { key: { hex: '62' }, dump: 'abcd', expiresAt: 0 },
   ])
+})
+
+test('caps backup imports by rows and bytes', () => {
+  assert.equal(MAX_BACKUP_BYTES, 128 * 1024 * 1024)
+  assert.equal(MAX_BACKUP_ROWS, 100000)
+  const rows = { rows: 2, bytes: 1e9 }
+  assert.throws(() => decodeBackup(JSON.stringify({ keys: [{}, {}, {}] }), Date.now(), rows), /3.*2|上限|limit/)
+  assert.throws(() => decodeBackup(JSON.stringify({ keys: [{}, {}, {}] }), Date.now(), { rows: 2 }), /3.*2|上限|limit/)
+  assert.throws(() => decodeBackup('ff,00,1\n62,00,1\n63,00,1\n', Date.now(), rows), /3.*2|上限|limit/)
+  assert.throws(() => decodeBackup('abcd', Date.now(), { rows: 1e9, bytes: 3 }), /3|字节|bytes|size/i)
+  assert.throws(() => decodeBackup(42), /文本|text/i)
+  assert.deepEqual(decodeBackup(JSON.stringify({ keys: [{ key: 'a' }] }), Date.now(), rows), [{ key: 'a' }])
+})
+
+test('the key cache retains at most its hard limit even when Redis returns a larger page', async () => {
+  const state = scanState()
+  await scanKeyBatches(state, 2, true, async () => ({ keys: ['a', 'b', 'c', 'd'], cursor: '' }), () => true, 3)
+  assert.deepEqual(state.keys, ['a', 'b'])
+  assert.deepEqual(state.pendingKeys, ['c'])
+  assert.equal(state.seen.size, 3)
+  assert.equal(state.truncated, true)
+  await scanKeyBatches(state, 3, false, async () => assert.fail('no completed scan requests another page'), () => true, 3)
+  assert.deepEqual(state.keys, ['a', 'b', 'c'])
 })

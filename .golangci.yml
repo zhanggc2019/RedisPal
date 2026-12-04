@@ -1,0 +1,23 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  exclusions:
+    generated: lax
+    paths:
+      - vendor$
+      - third_party$
+      - ".*\\.pb\\.go$"
+      - ".*\\.gen\\.go$"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

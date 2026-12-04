@@ -3,7 +3,6 @@ package redisdesk
 import (
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +10,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+// maxImportEntries bounds untrusted backup uploads before they reach Redis.
+const maxImportEntries = 100000
+
+// batchChunkSize keeps pipelines small enough for large multi-key selections.
+const batchChunkSize = 500
 
 // Page is one bounded scan result and its opaque continuation.
 type Page struct {
@@ -40,6 +44,10 @@ type Backup struct {
 // BatchResult reports completed operations and individual failures.
 type BatchResult struct {
 	Imported int      `json:"imported"`
+	Deleted  int      `json:"deleted"`
+	Affected int      `json:"affected"`
+	Skipped  int      `json:"skipped"`
+	Changed  []int    `json:"changed,omitempty"`
 	Errors   []string `json:"errors"`
 }
 
@@ -59,7 +67,10 @@ func masters(ctx context.Context, client redis.UniversalClient) ([]*redis.Client
 	if single, ok := client.(*redis.Client); ok {
 		return []*redis.Client{single}, nil
 	}
-	cluster := client.(*redis.ClusterClient)
+	cluster, ok := client.(*redis.ClusterClient)
+	if !ok {
+		return nil, fmt.Errorf("unsupported Redis topology %T", client)
+	}
 	var clients []*redis.Client
 	var mu sync.Mutex
 	err := cluster.ForEachMaster(ctx, func(_ context.Context, node *redis.Client) error {
@@ -169,157 +180,4 @@ func (s *Service) Info(ctx context.Context, id string, db int) (ServerInfo, erro
 		}
 	}
 	return info, nil
-}
-
-// Export snapshots selected keys with DUMP and PTTL in the same transaction per key.
-func (s *Service) Export(ctx context.Context, id string, db int, keys []Argument) ([]Backup, error) {
-	client, _, err := s.client(id, db)
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]Backup, 0, len(keys))
-	for _, key := range keys {
-		raw, err := key.raw()
-		if err != nil {
-			return nil, err
-		}
-		pipe := client.TxPipeline()
-		dump := pipe.Dump(ctx, raw)
-		ttl := pipe.PTTL(ctx, raw)
-		_, err = pipe.Exec(ctx)
-		if errors.Is(err, redis.Nil) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		entry := Backup{Key: key, Dump: hex.EncodeToString([]byte(dump.Val()))}
-		if ttl.Val() >= 0 {
-			entry.ExpiresAt = time.Now().Add(ttl.Val()).UnixMilli()
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
-}
-
-// Import restores dump entries independently and reports key conflicts or malformed rows.
-func (s *Service) Import(ctx context.Context, id string, db int, entries []Backup, replace bool) (BatchResult, error) {
-	result := BatchResult{Errors: []string{}}
-	client, connection, err := s.client(id, db)
-	if err != nil {
-		return result, err
-	}
-	if connection.options.ReadOnly {
-		return result, errors.New("this connection is read-only")
-	}
-	for i, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		key, keyErr := entry.Key.raw()
-		dump, dumpErr := hex.DecodeString(entry.Dump)
-		if keyErr != nil || dumpErr != nil || len(dump) == 0 {
-			result.Errors = append(result.Errors, fmt.Sprintf("row %d: invalid hexadecimal key or dump", i+1))
-			continue
-		}
-		var ttl time.Duration
-		if entry.ExpiresAt > 0 {
-			remaining := entry.ExpiresAt - time.Now().UnixMilli()
-			if remaining <= 0 {
-				result.Errors = append(result.Errors, fmt.Sprintf("row %d: entry has expired", i+1))
-				continue
-			}
-			if remaining > int64((1<<63-1)/time.Millisecond) {
-				result.Errors = append(result.Errors, fmt.Sprintf("row %d: expiry is out of range", i+1))
-				continue
-			}
-			ttl = time.Duration(remaining) * time.Millisecond
-		}
-		var command *redis.StatusCmd
-		if replace {
-			command = client.RestoreReplace(ctx, key, ttl, string(dump))
-		} else {
-			command = client.Restore(ctx, key, ttl, string(dump))
-		}
-		if err := command.Err(); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("row %d: %v", i+1, err))
-			continue
-		}
-		result.Imported++
-	}
-	return result, nil
-}
-
-// Delete removes the explicitly selected keys, including keys in different Cluster slots.
-func (s *Service) Delete(ctx context.Context, id string, db int, keys []Argument) (BatchResult, error) {
-	result := BatchResult{Errors: []string{}}
-	for i, key := range keys {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		value, err := s.command(ctx, id, db, []Argument{{Text: "DEL"}, key})
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("key %d: %v", i+1, err))
-			continue
-		}
-		result.Imported += int(value.(int64))
-	}
-	return result, nil
-}
-
-// Memory reports memory used by the keys in one scan page.
-func (s *Service) Memory(ctx context.Context, id string, db int, keys []Argument) ([]MemoryEntry, error) {
-	client, _, err := s.client(id, db)
-	if err != nil {
-		return nil, err
-	}
-	pipe := client.Pipeline()
-	calls := make([]*redis.IntCmd, len(keys))
-	for i, key := range keys {
-		raw, err := key.raw()
-		if err != nil {
-			return nil, err
-		}
-		calls[i] = pipe.MemoryUsage(ctx, raw)
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return nil, err
-	}
-	entries := make([]MemoryEntry, 0, len(keys))
-	for i, call := range calls {
-		switch err := call.Err(); {
-		case err == nil:
-			raw, _ := keys[i].raw()
-			entries = append(entries, MemoryEntry{Key: wireString(raw), Bytes: call.Val()})
-		case !errors.Is(err, redis.Nil):
-			return nil, err
-		}
-	}
-	return entries, nil
-}
-
-// Flush empties the selected database on all primaries, reporting any partial failure.
-func (s *Service) Flush(ctx context.Context, id string, db int) error {
-	client, connection, err := s.client(id, db)
-	if err != nil {
-		return err
-	}
-	if connection.options.ReadOnly {
-		return errors.New("this connection is read-only")
-	}
-	nodes, err := masters(ctx, client)
-	if err != nil {
-		return err
-	}
-	if len(nodes) == 1 {
-		_, err := s.command(ctx, id, db, []Argument{{Text: "FLUSHDB"}})
-		return err
-	}
-	var failures []error
-	for _, node := range nodes {
-		if err := node.FlushDB(ctx).Err(); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", node.Options().Addr, err))
-		}
-	}
-	return errors.Join(failures...)
 }

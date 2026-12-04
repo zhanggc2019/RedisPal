@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer as createHTTPServer } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -11,6 +11,7 @@ import { chromium, expect, test } from '@playwright/test'
 
 const addr = process.env.REDIS_TEST_ADDR
 const password = process.env.REDIS_TEST_PASSWORD || ''
+const buildVersion = process.env.ARDM_TEST_APP_VERSION || (await readFile(new URL('../../VERSION', import.meta.url), 'utf8')).trim()
 const runFile = promisify(execFile)
 
 /** Allocate a loopback-only CDP port for the isolated desktop test profile. */
@@ -60,6 +61,8 @@ async function launch(updateURL = '', showWindow = false) {
     await page.waitForLoadState('domcontentloaded')
     return {
       page,
+      profile,
+      exe,
       process: processHandle,
       release: async () => {
         await browser.close().catch(() => {})
@@ -130,6 +133,7 @@ async function english(page) {
   await page.getByRole('button', { name: /^(常规|General)$/ }).click()
   await page.getByRole('combobox', { name: /^(语言|Language)$/ }).selectOption('en')
   await page.getByRole('dialog').getByRole('button', { name: /^(关闭设置|Close settings)$/ }).click()
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('ardm-workspace-v1'))?.settings.language)).toBe('en')
 }
 
 /** Launch a graphical database tool from the selected connection's actions. */
@@ -137,6 +141,86 @@ async function databaseTool(page, name) {
   await page.getByRole('button', { name: 'Tools', exact: true }).click()
   await page.getByRole('navigation', { name: 'Database tools' }).getByRole('button', { name, exact: true }).click()
 }
+
+test('desktop migrates saved credentials and exports them only after opt-in', async () => {
+  test.skip(process.platform !== 'win32', 'requires native WebView2 and DPAPI')
+  const app = await launch()
+  const { page } = app
+  const password = 'workspace-migration-fixture'
+  try {
+    await expect(page.locator('.app')).toBeVisible()
+    await page.evaluate(password => {
+      localStorage.setItem('ardm-workspace-v1', JSON.stringify({
+        connections: [{ id: 'legacy', name: 'Legacy profile', addr: '127.0.0.1:6379', password }],
+        groups: [],
+        settings: { language: 'en' },
+      }))
+    }, password)
+    await page.reload()
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('ardm-workspace-v1')).version)).toBe(2)
+    let raw = await page.evaluate(() => localStorage.getItem('ardm-workspace-v1'))
+    expect(raw).not.toContain(password)
+    expect(JSON.parse(raw).connections[0].secretRef).toMatch(/^[a-f0-9]{32}$/)
+
+    await page.getByRole('button', { name: 'Legacy profile', exact: true }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Edit connection', exact: true }).click()
+    const edit = page.getByRole('dialog', { name: 'Edit connection' })
+    await expect(edit.getByLabel('Password', { exact: true })).toHaveValue(password)
+    await edit.getByRole('button', { name: 'Save connection' }).click()
+    await expect(edit).toBeHidden()
+    raw = await page.evaluate(() => localStorage.getItem('ardm-workspace-v1'))
+    expect(raw).not.toContain(password)
+
+    await page.evaluate(() => {
+      const click = HTMLAnchorElement.prototype.click
+      const createURL = URL.createObjectURL.bind(URL)
+      const blobs = new Map()
+      URL.createObjectURL = blob => {
+        const url = createURL(blob)
+        blobs.set(url, blob)
+        return url
+      }
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download === 'redis-connections.json') {
+          window.connectionExport = blobs.get(this.href).text().then(JSON.parse)
+        } else click.call(this)
+      }
+    })
+    for (const include of [false, true]) {
+      await page.getByRole('button', { name: 'Manage connections', exact: true }).click()
+      await page.getByRole('menuitem', { name: 'Export connections' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Export connections' })
+      const checkbox = dialog.getByRole('checkbox', { name: 'Include credentials (unencrypted)' })
+      await expect(checkbox).not.toBeChecked()
+      if (include) await checkbox.check()
+      await page.evaluate(() => { window.connectionExport = undefined })
+      await dialog.getByRole('button', { name: 'Export', exact: true }).click()
+      await expect.poll(() => page.evaluate(() => Boolean(window.connectionExport))).toBe(true)
+      const bundle = await page.evaluate(() => window.connectionExport)
+      expect(bundle.connections[0].secretRef).toBeUndefined()
+      expect(bundle.connections[0].password).toBe(include ? password : undefined)
+    }
+  } finally {
+    await app.release()
+  }
+})
+
+test('desktop keeps one process for the same workspace profile', async () => {
+  test.skip(process.platform !== 'win32', 'requires native WebView2')
+  const app = await launch()
+  try {
+    await expect(app.page.locator('.app')).toBeVisible()
+    await runFile(app.exe, [], {
+      windowsHide: true,
+      timeout: 8_000,
+      env: { ...process.env, ARDM_WEBVIEW_PROFILE: app.profile },
+    })
+    expect(app.process.exitCode).toBeNull()
+    await expect(app.page.locator('.app')).toBeVisible()
+  } finally {
+    await app.release()
+  }
+})
 
 test('desktop workspace menu and sidebar resize support the keyboard', async () => {
   test.skip(process.platform !== 'win32', 'requires native WebView2')
@@ -802,7 +886,11 @@ test('desktop creates and queries a Redis Search index', async ({}, info) => {
     await cli(page, 'HSET ' + key + ' name "Blue bicycle" price 300')
     await expect(page.getByRole('log').getByText('2', { exact: true })).toBeVisible()
     await databaseTool(page, 'Redis Search')
-    await page.getByRole('button', { name: 'Create index', exact: true }).click()
+    const createIndex = page.getByRole('button', { name: 'Create index', exact: true })
+    const unsupported = page.getByText('This Redis server does not support Redis Search (FT._LIST).', { exact: true })
+    await expect.poll(async () => await unsupported.isVisible() || await createIndex.isEnabled()).toBe(true)
+    test.skip(await unsupported.isVisible(), 'the isolated server has no Redis Search module')
+    await createIndex.click()
     const dialog = page.getByRole('dialog', { name: 'Create search index' })
     await dialog.getByLabel('Example key').fill(key)
     await dialog.getByRole('button', { name: 'Infer fields' }).click()
@@ -907,7 +995,7 @@ test('desktop groups help, shortcuts and About under the Help menu', async ({}, 
     await page.keyboard.press('End')
     await page.keyboard.press('Enter')
     const about = page.getByRole('dialog', { name: '关于 RedisPal', exact: true })
-    await expect(about).toContainText('v' + (process.env.ARDM_TEST_APP_VERSION || '0.0.1'))
+    await expect(about).toContainText('v' + buildVersion)
     await expect(about.getByRole('link', { name: 'GitHub 仓库' })).toBeVisible()
     if (process.env.ARDM_TEST_APP_VERSION === '0.1.1') {
       await expect(about.getByRole('heading', { name: '更新日志', exact: true })).toBeVisible()
@@ -943,8 +1031,8 @@ test('desktop groups help, shortcuts and About under the Help menu', async ({}, 
 /** Exercise startup polling and keep manual results in Help's updater. */
 test('desktop finds a new release automatically and offers its download page', async ({}, info) => {
   test.skip(process.platform !== 'win32', 'requires the native Windows build')
-  const version = process.env.ARDM_TEST_APP_VERSION || '0.0.1'
-  const latest = 'v' + version.replace(/\d+$/, patch => String(Number(patch) + 1))
+  const version = buildVersion
+  const latest = 'v' + version.split(/[-+]/, 1)[0].replace(/\d+$/, patch => String(Number(patch) + 1))
   let notes = '## 中文\n\n- 优化连接稳定性。\n\n## English\n\n- Improve connection stability.'
   let checks = 0
   let tag = latest
@@ -1189,6 +1277,7 @@ test('desktop app creates, edits, searches, backs up, restores and deletes Redis
     await language.selectOption('en')
     await expect(page.getByRole('dialog').getByRole('heading', { name: 'Settings' })).toBeVisible()
     await page.getByRole('dialog').getByRole('button', { name: 'Close settings', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('ardm-workspace-v1'))?.settings.language)).toBe('en')
     // Seed an existing workspace with the storage key used before the rename.
     await page.evaluate(() => {
       const workspace = JSON.parse(localStorage.getItem('ardm-workspace-v1'))
@@ -1217,11 +1306,21 @@ test('desktop app creates, edits, searches, backs up, restores and deletes Redis
     await page.getByLabel('TTL', { exact: true }).fill('90')
     await page.getByRole('button', { name: 'Update TTL' }).click()
     await expect(page.locator('.toast').getByText('TTL updated', { exact: true })).toBeVisible()
+    await expect(page.locator('.key-metadata')).toContainText('Estimated TTL')
     await page.getByLabel('Search keys', { exact: true }).fill(key)
     await page.getByLabel('Search keys', { exact: true }).press('Enter')
     await expect(page.locator('.keys-toolbar')).toContainText('1 keys')
     await page.getByRole('button', { name: 'Toggle tree/list' }).click()
     await expect(page.locator('.key-scroll').getByRole('button', { name: key, exact: true })).toBeVisible()
+    await page.getByTitle('Multi-select', { exact: true }).click()
+    await page.getByRole('checkbox', { name: key, exact: true }).check()
+    await page.getByRole('button', { name: 'Batch actions' }).click()
+    await page.getByRole('menuitem', { name: 'Set TTL', exact: true }).click()
+    const ttlDialog = page.getByRole('dialog', { name: 'Set TTL for selected keys' })
+    await ttlDialog.getByLabel('Set TTL for selected keys').fill('120')
+    await ttlDialog.getByRole('button', { name: 'Confirm' }).click()
+    await expect(page.locator('.toast')).toContainText('Updated · 1')
+    await page.getByTitle('Multi-select', { exact: true }).click()
 
     await page.getByRole('button', { name: 'New key', exact: true }).click()
     await page.getByLabel('Key name', { exact: true }).fill(hash)
@@ -1246,6 +1345,12 @@ test('desktop app creates, edits, searches, backs up, restores and deletes Redis
     await expect(page.getByRole('log').getByText('updated value', { exact: true })).toBeVisible()
     await cli(page, 'PTTL ' + key)
     await expect(page.getByRole('log').locator('pre').last()).toHaveText(/^\d+$/)
+    const cliInput = page.getByRole('combobox', { name: 'Redis command', exact: true })
+    await cliInput.press('Control+r')
+    const history = page.getByRole('dialog', { name: 'Command history' })
+    await history.getByRole('textbox', { name: 'Search command history' }).fill('GET ' + key)
+    await history.getByRole('button', { name: 'GET ' + key, exact: true }).click()
+    await expect(cliInput).toHaveValue('GET ' + key)
     await databaseTool(page, 'Memory analysis')
     await page.getByPlaceholder('Key pattern, e.g. session:*').fill(key + '*')
     await page.getByRole('button', { name: 'Analyze', exact: true }).click()

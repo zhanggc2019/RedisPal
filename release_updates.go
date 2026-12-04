@@ -54,9 +54,14 @@ type ReleaseUpdates struct {
 
 // newReleaseUpdates pins the default feed to RedisPal's GitHub repository.
 func newReleaseUpdates(version string) *ReleaseUpdates {
+	endpoint := "https://api.github.com/repos/" + releaseRepository + "/releases/latest"
+	version = "v" + strings.TrimPrefix(version, "v")
+	if semver.Prerelease(version) == "-dev" {
+		endpoint = ""
+	}
 	return &ReleaseUpdates{
-		version:  "v" + strings.TrimPrefix(version, "v"),
-		endpoint: "https://api.github.com/repos/" + releaseRepository + "/releases/latest",
+		version:  version,
+		endpoint: endpoint,
 		client:   &http.Client{Timeout: 8 * time.Second},
 	}
 }

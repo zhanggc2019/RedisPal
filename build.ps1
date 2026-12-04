@@ -2,7 +2,7 @@ param(
     [switch]$DesktopTest,
     [switch]$Installer,
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$')]
-    [string]$AppVersion = '0.0.1',
+    [string]$AppVersion = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'VERSION')).Trim(),
     [ValidatePattern('^https://[^\s"''\x60]+$')]
     [string]$UpdateManifestURL,
     [ValidatePattern('^[A-Za-z0-9+/]{43}=$')]

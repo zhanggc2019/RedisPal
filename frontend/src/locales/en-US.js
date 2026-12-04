@@ -1,0 +1,16 @@
+export default {
+  'updates.ready': 'Update ready. Restart to apply.',
+  'updates.downloading': 'Downloading and verifying update…',
+  'updates.available': 'Update available',
+  'updates.restart': 'Restart now',
+  'updates.install': 'Install update',
+  'updates.download': 'View and download',
+  'updates.current': 'You are up to date',
+  'updates.checkError': 'Could not check for updates',
+  'updates.applyError': 'Update failed',
+  'workspace.saveError': 'Could not save the workspace',
+  'workspace.export': 'Export connections',
+  'workspace.exportDetails': 'Credentials are excluded by default. Selecting the checkbox writes passwords, private keys, and passphrases in plaintext. Keep the file private.',
+  'workspace.exportSecrets': 'Include credentials (unencrypted)',
+  'workspace.exportConfirm': 'Export',
+}

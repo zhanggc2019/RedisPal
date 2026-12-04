@@ -21,16 +21,16 @@ RedisPal 是一款 Windows Redis 桌面客户端。你可以在侧栏管理连�
 2. 点击「测试连接」，确认后选择「保存连接」，再点击侧栏中的连接名称。
 3. 选择数据库，通过键树或搜索框找到键。打开键可以查看数据类型、值和 TTL。切换侧栏的「工具」可打开 Redis CLI、实时监控和其他数据库工具。
 
-导出的连接 JSON 包含连接中已保存的密码。左侧栏底部的「帮助」提供使用指南、快捷键、更新检查和版本信息。
+保存的连接凭据由操作系统保护。导出的连接 JSON 默认省略密码、私钥和口令。勾选「包含凭据（不加密）」时，这些信息会以明文写入文件。左侧栏底部的「帮助」提供使用指南、快捷键、更新检查和版本信息。
 
 ## 功能概览
 
 | 功能 | 支持内容 |
 | --- | --- |
 | 连接管理 | 单机、Cluster、Sentinel、ACL、SSH 和 TLS。支持连接测试、分组、克隆和只读模式，可拖动连接调整分组。SSH 使用系统或指定的 `known_hosts` 文件验证主机密钥。 |
-| 键浏览与迁移 | 数据库切换和命名、精确及通配符搜索、树形和平铺视图、批量删除。默认每批加载 10,000 个键，可停止并继续加载，树形目录显示已加载的后代键数。可复制键到同一连接的其他数据库，或通过 JSON 备份迁移到其他连接。支持导入 JSON 或兼容的 CSV 备份。 |
+| 键浏览与迁移 | 数据库切换和命名、精确及通配符搜索、树形和平铺视图。默认每批加载 10,000 个键，单连接最多缓存 50,000 个键。多选支持删除、设置 TTL，以及复制或移动到同一服务器的其他数据库。可导入 JSON 或兼容的 CSV 备份，导入支持查看进度和停止。 |
 | 数据编辑 | 可视化编辑 String、Hash、List、Set、ZSet、Stream、RedisJSON、TimeSeries、Vector Set 和 Array。Stream 支持实时刷新、消费组和待处理消息管理。扩展类型和 Hash 字段 TTL 需要服务器支持对应命令。 |
-| 命令与诊断 | Redis CLI 提供历史、补全和命令文件。工具包含服务器概览、Pub/Sub、Redis Search、实时监控、命令日志、慢日志和内存分析。 |
+| 命令与诊断 | Redis CLI 提供补全、命令文件，以及可用 Ctrl+R 搜索的命令历史。工具包含服务器概览、Pub/Sub、Redis Search、实时监控、命令日志、慢日志和内存分析。 |
 | 值的查看格式 | 支持 Text、JSON、Hex、Binary、MessagePack、PHP、Java、Pickle、Protobuf 和压缩格式。自定义格式化器启动指定程序，并通过标准输入传入值。 |
 | 工作区与外观 | 多标签工作区。支持浅色、深色和跟随系统，提供简体中文和英文界面，以及配色、字体、缩放和快捷键。 |
 
@@ -46,7 +46,7 @@ RedisPal 启动时和运行期间每六小时检查更新，也可在「帮助 �
 
 ## 从源码构建
 
-RedisPal 使用 Go、Wails 3.1、Vue 3 和 Vite。Windows 构建需要 Go 1.27 或更新版和 Node.js 22.12 或更新版。运行应用需要 Microsoft Edge WebView2 Runtime。
+RedisPal 使用 Go、Wails 3.1、Vue 3 和 Vite。Windows 构建需要 Go 1.27 或更新版和 Node.js 22.13 或更新版。运行应用需要 Microsoft Edge WebView2 Runtime。
 
 在仓库根目录运行以下命令。
 
@@ -56,6 +56,8 @@ RedisPal 使用 Go、Wails 3.1、Vue 3 和 Vite。Windows 构建需要 Go 1.27 �
 ```
 
 构建脚本按锁文件安装前端依赖，并将 Vite 产物嵌入 EXE。安装 [NSIS](https://nsis.sourceforge.io/Download) 后，`.\build.ps1 -Installer` 同时生成 `bin/RedisPal.exe` 和 `bin/RedisPal-windows-x64-setup.exe`。
+
+本地开发版使用 `VERSION` 中的版本号，默认关闭 GitHub 更新检查。正式构建使用发布标签指定的版本号。
 
 ### 启动参数
 
@@ -73,7 +75,8 @@ RedisPal 使用 Go、Wails 3.1、Vue 3 和 Vite。Windows 构建需要 Go 1.27 �
 .\build.ps1 -DesktopTest
 $env:REDIS_TEST_ADDR = '127.0.0.1:6379'
 $env:REDIS_TEST_PASSWORD = Read-Host 'Redis test password'
-go test -race -cover ./...
+go test -race -cover . ./internal/...
+npm.cmd --prefix frontend run lint
 npm.cmd --prefix frontend test
 npm.cmd --prefix frontend run test:desktop
 ```

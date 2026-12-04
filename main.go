@@ -1,12 +1,16 @@
 package main
 
 import (
+	"crypto/sha256"
 	"embed"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"redismanager/internal/redisdesk"
+	"runtime"
+	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -35,20 +39,36 @@ func main() {
 	}
 	windows := application.WindowsOptions{WebviewUserDataPath: profile}
 	desktopWindow := &DesktopWindow{icon: icon}
-	releaseUpdates := newReleaseUpdates(appVersion)
+	releaseUpdates := newReleaseUpdates(buildVersion())
 	configureDesktopTest(&windows, releaseUpdates)
 	startup, err := redisdesk.ParseLaunchProfile(os.Args[1:])
 	if err != nil {
 		log.Print(err)
 	}
+	var credentialsDir string
+	if profile != "" {
+		profile = filepath.Clean(profile)
+		if absolute, err := filepath.Abs(profile); err == nil {
+			profile = absolute
+		}
+		credentialsDir = filepath.Join(profile, "RedisPalCredentials")
+		windows.WebviewUserDataPath = profile
+	}
+	secrets := redisdesk.NewSecretStore(credentialsDir)
+	singleInstance := &application.SingleInstanceOptions{UniqueID: profileInstanceID(profile)}
+	singleInstance.OnSecondInstanceLaunch = func(application.SecondInstanceData) {
+		desktopWindow.restore()
+	}
 	app := application.New(application.Options{
-		Name: appName,
-		Icon: icon,
+		Name:           appName,
+		Icon:           icon,
+		SingleInstance: singleInstance,
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(frontend),
 		},
 		Services: []application.Service{
-			application.NewService(redisdesk.NewService(startup)),
+			application.NewService(redisdesk.NewWorkspaceService(startup, secrets)),
+			application.NewService(secrets),
 			application.NewService(releaseUpdates),
 			application.NewService(desktopWindow),
 		},
@@ -65,4 +85,13 @@ func main() {
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// profileInstanceID prevents multiple processes from sharing one WebView profile.
+func profileInstanceID(profile string) string {
+	if runtime.GOOS == "windows" {
+		profile = strings.ToLower(profile)
+	}
+	key := sha256.Sum256([]byte(profile))
+	return fmt.Sprintf("com.redispal.%x", key[:12])
 }

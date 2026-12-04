@@ -66,9 +66,14 @@ func (d *DesktopWindow) MinimiseToTray(openLabel, quitLabel string) {
 // restore shows and focuses the same live WebView window.
 func (d *DesktopWindow) restore() {
 	application.InvokeSync(func() {
+		if d.window == nil {
+			return
+		}
 		d.window.Show()
 		d.window.UnMinimise()
 		d.window.Focus()
-		d.tray.Hide()
+		if d.tray != nil {
+			d.tray.Hide()
+		}
 	})
 }

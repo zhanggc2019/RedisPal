@@ -10,7 +10,7 @@ const ConnectionForm = defineComponent({
   },
 })
 
-const props = defineProps({ initial: Object, groups: Array, editing: Boolean })
+const props = defineProps({ initial: Object, groups: Array, editing: Boolean, saving: Boolean })
 const emit = defineEmits(['close', 'save'])
 const tr = inject('tr')
 const draft = reactive({ ...props.initial })
@@ -40,7 +40,7 @@ async function pick(field, label) {
 
 /** Ping Redis with the current form values and report connection/authentication failures. */
 async function verify() {
-  if (busy.value) return
+  if (busy.value || props.saving) return
   const revision = draftRevision
   const options = { ...draft, addr: draft.addr.trim() }
   busy.value = true
@@ -62,13 +62,13 @@ async function verify() {
 
 /** Submit the editable connection while leaving its persistent ID unchanged. */
 function save() {
-  if (busy.value) return
+  if (busy.value || props.saving) return
   emit('save', { ...draft, addr: draft.addr.trim(), name: draft.name.trim() || draft.addr.trim() })
 }
 </script>
 
 <template>
-  <WorkspaceDialog title-id="connection-title" :busy="busy" @close="emit('close')">
+  <WorkspaceDialog title-id="connection-title" :busy="busy || saving" @close="emit('close')">
     <template #default="{ requestClose, closeDisabled }">
       <ConnectionForm>
       <form class="modal connection-modal" aria-modal="true" aria-labelledby="connection-title" role="dialog" @submit.prevent="save">
@@ -203,7 +203,7 @@ function save() {
           <NButton size="small" :loading="busy" :aria-label="testLabel" :aria-disabled="busy || undefined" @click="verify">{{ testLabel }}</NButton>
           <span class="spacer"></span>
           <NButton size="small" :disabled="closeDisabled" @click="requestClose">{{ tr('取消', 'Cancel') }}</NButton>
-          <NButton size="small" type="primary" attr-type="submit" class="primary" :disabled="busy">{{ tr('保存连接', 'Save connection') }}</NButton>
+          <NButton size="small" type="primary" attr-type="submit" class="primary" :loading="saving" :disabled="closeDisabled">{{ tr('保存连接', 'Save connection') }}</NButton>
         </footer>
       </form>
       </ConnectionForm>

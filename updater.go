@@ -2,10 +2,12 @@ package main
 
 import (
 	"crypto/ed25519"
+	_ "embed"
 	"encoding/base64"
 	"errors"
 	"log"
 	"net/url"
+	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/updater"
@@ -14,10 +16,21 @@ import (
 
 // Release builds can pin a Wails manifest URL and public key via Go linker flags.
 var (
-	appVersion        = "0.0.1"
+	appVersion        string
 	updateManifestURL string
 	updatePublicKey   string
 )
+
+//go:embed VERSION
+var developmentVersion string
+
+// buildVersion prefers the version assigned to a release over the local development version.
+func buildVersion() string {
+	if appVersion != "" {
+		return appVersion
+	}
+	return strings.TrimSpace(developmentVersion)
+}
 
 // updateSettings enables self-update only for a configured HTTPS feed with a pinned Ed25519 key.
 func updateSettings(version, manifestURL, publicKey string) (*updater.Config, error) {
@@ -46,7 +59,7 @@ func updateSettings(version, manifestURL, publicKey string) (*updater.Config, er
 
 // configureUpdater initializes the signed release channel.
 func configureUpdater(app *application.App) bool {
-	settings, err := updateSettings(appVersion, updateManifestURL, updatePublicKey)
+	settings, err := updateSettings(buildVersion(), updateManifestURL, updatePublicKey)
 	if err != nil {
 		log.Print(err)
 		return false

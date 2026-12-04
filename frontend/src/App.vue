@@ -1,45 +1,43 @@
 <script setup>
-import { computed, markRaw, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowReactive, watch } from 'vue'
+import { computed, defineAsyncComponent, markRaw, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowReactive, watch } from 'vue'
 import { darkTheme, enUS, NConfigProvider, zhCN } from 'naive-ui'
 import {
   Activity, BookOpen, ChevronDown, ChevronRight, CircleCheck, CircleHelp, Database, Download, Ellipsis, Folder,
   FolderPlus, Info, Keyboard, List, ListChecks, Network, Plus, RefreshCw, Search, Server, Settings, Terminal, Trash2, Upload, X,
 } from '@lucide/vue'
-import { Application, Browser, call, desktopCall, Events, updateCall, Window } from './api.js'
-import { asArg, createKeyTreeIndex, decodeBackup, display, download, identity, normalizeConnections, scanKeyBatches } from './model.js'
+import { Application, call, describeError, desktopCall, Events, secretCall, Window } from './api.js'
+import { asArg, display, download, identity, normalizeConnections } from './model.js'
+import { decodeBackup, MAX_BACKUP_BYTES, restoreBackup } from './backup.js'
+import { DEFAULT_KEY_PAGE_SIZE, KEY_PAGE_SIZES, MAX_BACKUP_MB, MAX_LOADED_KEYS, WORKSPACE_STORAGE_KEY } from './config.js'
+import { createKeyedTranslator, createTranslator } from './i18n.js'
 import { normalizeLanguage } from './locale.js'
-import { tabName } from './tabs.js'
 import { appearance, normalizePreset } from './theme.js'
+import { indexKeys, useKeyScan } from './useKeyScan.js'
+import { useReleaseUpdates } from './useReleaseUpdates.js'
+import { useWorkspacePersistence } from './useWorkspacePersistence.js'
+import { useWorkspaceTabs } from './useWorkspaceTabs.js'
+import { loadWorkspace, migrateProfiles, profileForStorage, withoutProfileSecrets } from './workspace.js'
 import ConnectionDialog from './ConnectionDialog.vue'
 import KeyTree from './KeyTree.vue'
 import WorkspaceSidebar from './components/WorkspaceSidebar.vue'
 import KeyPanel from './KeyPanel.vue'
 import ServerPanel from './ServerPanel.vue'
-import CliPanel from './CliPanel.vue'
 import ToolsPanel from './ToolsPanel.vue'
-import ProfilerPanel from './ProfilerPanel.vue'
-import PubSubPanel from './PubSubPanel.vue'
-import SearchPanel from './SearchPanel.vue'
 import WorkspaceTabs from './components/WorkspaceTabs.vue'
 import WorkspaceMenu from './components/WorkspaceMenu.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import HelpDialog from './components/HelpDialog.vue'
 import ShortcutsDialog from './components/ShortcutsDialog.vue'
 
-/** Read the saved workspace and recover cleanly from invalid browser storage. */
-function saved() {
-  try {
-    return JSON.parse(localStorage.getItem('ardm-workspace-v1')) || {}
-  } catch {
-    return {}
-  }
-}
+const CliPanel = defineAsyncComponent(() => import('./CliPanel.vue'))
+const ProfilerPanel = defineAsyncComponent(() => import('./ProfilerPanel.vue'))
+const PubSubPanel = defineAsyncComponent(() => import('./PubSubPanel.vue'))
+const SearchPanel = defineAsyncComponent(() => import('./SearchPanel.vue'))
 
-const restored = saved()
+const loadedWorkspace = loadWorkspace(localStorage, WORKSPACE_STORAGE_KEY)
+const restored = loadedWorkspace.workspace
 const connections = ref(restored.connections || [])
 const groups = ref(restored.groups || [])
-const keyPageSizes = [100, 400, 1000, 5000, 10000]
-const defaultKeyPageSize = 10000
 const { scanCount: legacyScanCount, ...savedSettings } = restored.settings || {}
 // Older workspaces saved 400 even when the user had never selected a batch size.
 const savedKeyPageSize = savedSettings.keyPageSize ?? (legacyScanCount === 400 ? undefined : legacyScanCount)
@@ -47,146 +45,58 @@ const settings = reactive({
   theme: 'light', sidebar: 264, zoom: 100, recentConnections: [],
   ...savedSettings, language: normalizeLanguage(restored.settings?.language),
   font: typeof savedSettings.font === 'string' ? savedSettings.font : '',
-  keyPageSize: keyPageSizes.includes(savedKeyPageSize) ? savedKeyPageSize : defaultKeyPageSize,
+  keyPageSize: KEY_PAGE_SIZES.includes(savedKeyPageSize) ? savedKeyPageSize : DEFAULT_KEY_PAGE_SIZE,
   scheme: normalizePreset(restored.settings?.scheme),
 })
-const sessions = reactive({})
-const connectionErrors = reactive({})
+const sessions = reactive(Object.create(null))
+const connectionErrors = reactive(Object.create(null))
 const sidebarMode = ref('keys')
 const viewportWidth = ref(innerWidth)
+const sidebarPreview = ref(null)
 /** Preserve room for the workbench when the window or zoom reduces its logical width. */
 const sidebarMax = computed(() => {
   const logicalWidth = viewportWidth.value / (settings.zoom / 100)
   return Math.max(224, Math.floor(logicalWidth * (logicalWidth < 720 ? .40 : .55)))
 })
-const tabs = ref([{ id: 'home', kind: 'home' }])
-const activeId = ref('home')
-const focusTabId = ref(null)
-const active = computed(() => tabs.value.find(tab => tab.id === activeId.value) ?? tabs.value[0])
-const tabNames = computed(() => Object.fromEntries(tabs.value.map(tab => [tab.id, tabName(tab, connections.value, tr)])))
 const selectedId = ref('')
 const connection = computed(() => connections.value.find(item => item.id === selectedId.value))
 const session = computed(() => sessions[selectedId.value])
-const hasMoreKeys = computed(() => Boolean(session.value?.cursor === null || session.value?.cursor || session.value?.pendingKeys?.length))
 const connectionFilter = ref('')
 const searchingConnections = ref(false)
 const collapsedGroups = reactive(new Set())
 const draggedConnection = ref(null)
 const dropGroup = ref(null)
 const connectionDialog = ref(null)
+const savingConnection = ref(false)
 const settingsOpen = ref(false)
 const helpSection = ref(null)
 const closePrompt = ref(false)
 const closeBusy = ref(false)
-const releaseConfig = ref({ version: '', github: false })
-const availableUpdate = ref(null)
-const updateFeedback = ref(null)
-const checkingUpdates = ref(false)
-const updating = ref(false)
-/** Describe the release both in the update dialog and on the Help indicator. */
-const updateTitle = computed(() => {
-  if (availableUpdate.value?.ready) return tr('更新已就绪，重启后生效', 'Update ready. Restart to apply.')
-  if (updating.value && releaseConfig.value.signed) return tr('正在下载并验证更新…', 'Downloading and verifying update…')
-  return tr('发现新版本', 'Update available')
-})
-/** Label the action that the current build can take for the release. */
-const updateAction = computed(() => {
-  if (availableUpdate.value?.ready) return tr('立即重启', 'Restart now')
-  return releaseConfig.value.signed ? tr('安装更新', 'Install update') : tr('查看并下载', 'View and download')
-})
-const deferredRestart = ref(false)
-const updatePending = computed(() => Boolean(availableUpdate.value && !deferredRestart.value))
 const shortcutsOpen = ref(false)
 const context = ref(null)
 const question = ref(null)
 const message = ref(null)
 const fileInput = ref(null)
 const backupInput = ref(null)
+const backupJob = ref(null)
+const batchBusy = ref(false)
 const searchInput = ref(null)
 const themeQuery = matchMedia('(prefers-color-scheme: dark)')
 const systemDark = ref(themeQuery.matches)
 let messageTimer
-let updateTimer
-let reportUpdateCheck = false
 let stopCloseListener
 let stopTrayQuitListener
 let questionRevision = 0
 
 /** Select the current interface language for a label. */
-function tr(zh, en) {
-  return settings.language === 'en' ? en : zh
-}
+const tr = createTranslator(() => settings.language)
+const t = createKeyedTranslator(() => settings.language)
 
 /** Show the result of a server or workspace operation. */
 function notify(text, error = false) {
   clearTimeout(messageTimer)
-  message.value = { text: text?.message || String(text), error }
+  message.value = { text: describeError(text), error }
   messageTimer = setTimeout(() => { message.value = null }, error ? 8000 : 4200)
-}
-
-/** Read the build version and check its update feed in the background. */
-async function startUpdateChecks() {
-  releaseConfig.value = await updateCall('Configuration')
-  if (!releaseConfig.value.github && !releaseConfig.value.signed) return
-  void checkForUpdate(helpSection.value === 'updates')
-  updateTimer = setInterval(checkForUpdate, 6 * 60 * 60 * 1000)
-}
-
-/** Check for a stable release and report a manual request that joins an existing check. */
-async function checkForUpdate(manual = false) {
-  if (updating.value) return
-  if (manual) {
-    reportUpdateCheck = true
-    updateFeedback.value = null
-  }
-  if (checkingUpdates.value) return
-  checkingUpdates.value = true
-  try {
-    const release = await updateCall('Check')
-    if (!release.version) {
-      availableUpdate.value = null
-      if (reportUpdateCheck) updateFeedback.value = { text: tr('当前已是最新版本', 'You are up to date') }
-    } else if (reportUpdateCheck || release.ready || release.version !== localStorage.getItem('ardm-dismissed-update')) {
-      availableUpdate.value = release
-      updateFeedback.value = null
-      if (reportUpdateCheck) deferredRestart.value = false
-    }
-  } catch (error) {
-    if (reportUpdateCheck) updateFeedback.value = { text: tr('检查更新失败', 'Could not check for updates') + ' · ' + (error.message || String(error)), error: true }
-  } finally {
-    reportUpdateCheck = false
-    checkingUpdates.value = false
-  }
-}
-
-/** Hide the automatic prompt for this release until a newer version is published. */
-function dismissUpdate() {
-  localStorage.setItem('ardm-dismissed-update', availableUpdate.value.version)
-  availableUpdate.value = null
-  updateFeedback.value = null
-}
-
-/** Apply the current update action while leaving its result beside the release. */
-async function openUpdate() {
-  const release = availableUpdate.value
-  if (!release || checkingUpdates.value || updating.value) return
-  updateFeedback.value = null
-  updating.value = true
-  try {
-    if (release.ready) {
-      if (tabs.value.some(tab => tab.dirty)) helpSection.value = null
-      if (await confirmDiscard(tabs.value)) await updateCall('RestartUpdate')
-    } else if (releaseConfig.value.signed) {
-      await updateCall('PrepareUpdate', release.version)
-      availableUpdate.value = { ...release, ready: true }
-    } else {
-      await Browser.OpenURL(release.url)
-    }
-  } catch (error) {
-    updateFeedback.value = { text: tr('更新失败', 'Update failed') + ' · ' + (error.message || String(error)), error: true }
-  } finally {
-    updating.value = false
-  }
 }
 
 /** Open a Help command and immediately check the feed when requested. */
@@ -209,7 +119,7 @@ function answer(ok) {
   const dialog = question.value
   if (!dialog) return
   question.value = null
-  dialog.resolve(ok ? (dialog.input ? dialog.value : true) : null)
+  dialog.resolve(ok ? (dialog.checkbox ? { checked: Boolean(dialog.checked) } : dialog.input ? dialog.value : true) : null)
 }
 
 provide('tr', tr)
@@ -227,9 +137,14 @@ async function confirmDiscard(candidates) {
     danger: true,
   }))
 }
-watch([connections, groups, settings], () => {
-  localStorage.setItem('ardm-workspace-v1', JSON.stringify({ connections: connections.value.filter(item => !item.temporary), groups: groups.value, settings }))
-}, { deep: true })
+/** Write private connection fields to the native credential store. */
+const protect = secrets => secretCall('Save', secrets)
+/** Release an unused reference after its replacement was committed. */
+const removeSecret = ref => secretCall('Delete', ref)
+const workspace = useWorkspacePersistence({
+  loaded: loadedWorkspace, connections, groups, settings, protect, remove: removeSecret,
+  onError: error => notify(t('workspace.saveError') + ' · ' + describeError(error), true),
+})
 watch(() => settings.language, lang => {
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang
 }, { immediate: true })
@@ -244,30 +159,68 @@ const selectedKeys = computed(() => session.value?.keys.filter(key => session.va
 const recentConnections = computed(() => (Array.isArray(settings.recentConnections) ? settings.recentConnections : [])
   .map(id => connections.value.find(item => item.id === id && !item.temporary)).filter(Boolean))
 const connectingOrClosing = new Set()
+const { hasMoreKeys, keyLoadCapped, scan, stopScan, cancelScan } = useKeyScan({ sessions, connections, session, settings, notify })
+const { tabs, activeId, focusTabId, active, tabNames, openTab, activateTab, closeTabs, closeTab, removeTabs, databaseTabs, clearTabFocus } =
+  useWorkspaceTabs({ connections, selectedId, sessions, tr, confirmDiscard, dismissMenu: () => { context.value = null } })
+const { releaseConfig, availableUpdate, updateFeedback, checkingUpdates, updating, deferredRestart, updatePending, updateTitle, updateAction, checkForUpdate, dismissUpdate, openUpdate } =
+  useReleaseUpdates({ t, helpSection, beforeRestart })
+
+/** Confirm unsaved tabs and persist pending settings before applying an update. */
+async function beforeRestart() {
+  if (tabs.value.some(tab => tab.dirty)) helpSection.value = null
+  if (!await confirmDiscard(tabs.value)) return false
+  await workspace.ready
+  workspace.flush()
+  return true
+}
 
 /** Open an empty editor or a copy of the selected connection. */
-function editConnection(item = null, clone = false) {
+async function editConnection(item = null, clone = false) {
   context.value = null
   const defaults = normalizeConnections([{ addr: '127.0.0.1:6379', name: ' ', separator: ':' }]).connections[0]
-  const initial = { ...defaults, name: '', ...item }
-  delete initial.temporary
-  if (clone) {
-    initial.id = crypto.randomUUID()
-    initial.name += tr(' 副本', ' copy')
-    initial.dbNames = { ...initial.dbNames }
+  try {
+    if (item) {
+      await workspace.ready
+      item = connections.value.find(profile => profile.id === item.id) ?? item
+    }
+    const credentials = item?.secretRef ? await secretCall('Load', item.secretRef) : {}
+    const initial = { ...defaults, name: '', ...item, ...credentials }
+    delete initial.temporary
+    delete initial.secretRef
+    if (clone) {
+      initial.id = crypto.randomUUID()
+      initial.name += tr(' 副本', ' copy')
+      initial.dbNames = { ...initial.dbNames }
+    }
+    connectionDialog.value = { initial, editing: Boolean(item && !clone) }
+  } catch (error) {
+    notify(error, true)
   }
-  connectionDialog.value = { initial, editing: Boolean(item && !clone) }
 }
 
 /** Save connection changes and release live clients when their settings change. */
 async function saveConnection(item) {
-  const index = connections.value.findIndex(connection => connection.id === item.id)
-  if (index === -1) connections.value.push(item)
-  else {
+  if (savingConnection.value) return
+  savingConnection.value = true
+  let unusedRef
+  try {
+    await workspace.ready
     if (sessions[item.id] && !await disconnect(item.id)) return
-    connections.value[index] = item
+    const [profile, ref] = await profileForStorage(item, protect)
+    unusedRef = ref
+    const previous = connections.value.find(connection => connection.id === item.id)
+    const next = previous ? connections.value.map(connection => connection === previous ? profile : connection) : [...connections.value, profile]
+    workspace.commit(next)
+    connections.value = next
+    unusedRef = ''
+    connectionDialog.value = null
+    if (previous?.secretRef) await removeSecret(previous.secretRef)
+  } catch (error) {
+    notify(error, true)
+  } finally {
+    if (unusedRef) await removeSecret(unusedRef).catch(() => {})
+    savingConnection.value = false
   }
-  connectionDialog.value = null
 }
 
 /** Open a saved server and populate its database selector and first key page. */
@@ -315,6 +268,7 @@ async function disconnect(id) {
     if (!await confirmDiscard(closing)) return false
     if (sessions[id]) {
       sessions[id].closing = true
+      cancelScan(sessions[id])
       await call('Disconnect', id)
     }
     delete sessions[id]
@@ -334,8 +288,17 @@ async function disconnect(id) {
 async function removeConnection(item) {
   context.value = null
   if (!await ask({ title: tr('删除连接', 'Delete connection'), text: item.name, danger: true })) return
-  if (!await disconnect(item.id)) return
-  connections.value = connections.value.filter(connection => connection.id !== item.id)
+  try {
+    await workspace.ready
+    if (!await disconnect(item.id)) return
+    const ref = connections.value.find(connection => connection.id === item.id)?.secretRef
+    const next = connections.value.filter(connection => connection.id !== item.id)
+    workspace.commit(next)
+    connections.value = next
+    if (ref) await removeSecret(ref)
+  } catch (error) {
+    notify(error, true)
+  }
 }
 
 /** Add or rename a locally stored connection group. */
@@ -412,17 +375,28 @@ async function importConnections(event) {
   event.target.value = ''
   if (!file) return
   try {
+    await workspace.ready
+    if (file.size > MAX_BACKUP_BYTES) throw new Error(tr('连接文件过大', 'Connection file is too large'))
     const parsed = normalizeConnections(JSON.parse(await file.text()))
-    for (const group of parsed.groups) {
-      const present = groups.value.find(item => item.id === group.id || item.name === group.name)
-      if (present) {
-        for (const item of parsed.connections) if (item.groupId === group.id) item.groupId = present.id
-      } else groups.value.push(group)
-    }
-    for (const item of parsed.connections) {
-      if (connections.value.some(connection => connection.id === item.id)) item.id = crypto.randomUUID()
-      connections.value.push(item)
-    }
+    await migrateProfiles(parsed.connections, protect, removeSecret, imported => {
+      const nextGroups = [...groups.value]
+      const groupMap = new Map()
+      for (const group of parsed.groups) {
+        const present = nextGroups.find(item => item.id === group.id || item.name === group.name)
+        groupMap.set(group.id, present?.id ?? group.id)
+        if (!present) nextGroups.push(group)
+      }
+      const ids = new Set(connections.value.map(item => item.id))
+      const next = [...connections.value]
+      for (const item of imported) {
+        const id = ids.has(item.id) ? crypto.randomUUID() : item.id
+        ids.add(id)
+        next.push({ ...item, id, groupId: groupMap.get(item.groupId) ?? '' })
+      }
+      workspace.commit(next, nextGroups)
+      connections.value = next
+      groups.value = nextGroups
+    })
     notify(tr('已导入连接', 'Connections imported') + ' · ' + parsed.connections.length)
   } catch (error) {
     notify(error, true)
@@ -431,59 +405,31 @@ async function importConnections(event) {
 
 /** Export saved profiles and groups in a single configuration bundle. */
 async function exportConnections() {
-  if (!await ask({ title: tr('导出连接', 'Export connections'), text: tr('连接文件包含已保存的密码。', 'This file includes saved passwords.') })) return
-  download('redis-connections.json', JSON.stringify({ connections: connections.value.filter(item => !item.temporary), groups: groups.value }, null, 2))
-}
-
-function indexKeys(state, separator, keys) {
-  const index = state.tree && separator ? markRaw(createKeyTreeIndex(separator)) : null
-  index?.append(keys)
-  state.keyIndex = index
-}
-
-/** Fill one key-list batch and carry overflow from Redis SCAN into subsequent batches. */
-async function scan(id, reset = false, all = false) {
-  const state = sessions[id]
-  if (!state || state.connecting || (state.loading && !reset) || (!reset && state.cursor === '' && !state.pendingKeys.length)) return
-  const { separator } = connections.value.find(item => item.id === id)
-  if (reset) {
-    indexKeys(state, separator, [])
-    state.selected.clear()
-  }
-  const revision = ++state.revision
-  const isCurrent = () => revision === state.revision && sessions[id] === state
-  const { db, query, exact } = state
-  const pageSize = settings.keyPageSize
-  const limit = all ? Infinity : (reset ? 0 : state.keys.length) + pageSize
-  state.loading = true
-  const pattern = exact ? query : (!query ? '*' : /[*?\[\\]/.test(query) ? query : '*' + query + '*')
+  const answer = await ask({
+    title: t('workspace.export'),
+    text: t('workspace.exportDetails'),
+    checkbox: t('workspace.exportSecrets'),
+    confirmLabel: t('workspace.exportConfirm'),
+  })
+  if (!answer) return
   try {
-    await scanKeyBatches(state, limit, reset, cursor => {
-      const request = call('Scan', id, db, pattern, cursor, exact, pageSize)
-      state.scanRequest = request
-      return request
-    }, isCurrent)
-  } catch (error) {
-    if (isCurrent()) notify(error, true)
-  } finally {
-    if (isCurrent()) {
-      state.scanRequest = null
-      if (state.sorting) {
-        state.keys = shallowReactive(state.keys.slice().sort((a, b) => display(a).localeCompare(display(b))))
-        indexKeys(state, separator, state.keys)
+    await workspace.ready
+    const exported = []
+    for (const item of connections.value.filter(item => !item.temporary)) {
+      const profile = withoutProfileSecrets(item)
+      if (answer.checked) {
+        if (item.secretRef) Object.assign(profile, await secretCall('Load', item.secretRef))
+        else {
+          const { secretRef: _, ...legacy } = item
+          Object.assign(profile, legacy)
+        }
       }
-      state.loading = false
+      exported.push(profile)
     }
+    download('redis-connections.json', JSON.stringify({ connections: exported, groups: groups.value }, null, 2))
+  } catch (error) {
+    notify(error, true)
   }
-}
-
-function stopScan() {
-  const state = session.value
-  const request = state.scanRequest
-  state.revision++
-  state.loading = false
-  state.scanRequest = null
-  void request?.cancel()
 }
 
 /** Save a search suggestion and restart from the beginning of the selected database. */
@@ -537,52 +483,6 @@ function checkKey(key) {
   else selected.add(id)
 }
 
-/** Reuse a key/status tab, or create a fresh CLI tab with its own session history. */
-function openTab(data, fresh = false) {
-  const id = fresh ? crypto.randomUUID() : JSON.stringify([data.kind, data.connection, data.db, data.key === undefined ? null : identity(data.key)])
-  if (sessions[data.connection]?.closing) return
-  if (!tabs.value.some(tab => tab.id === id)) tabs.value.push({ id, ...data })
-  activateTab(id)
-}
-
-/** Activate a workspace tab and restore the corresponding sidebar connection. */
-function activateTab(id) {
-  activeId.value = id
-  const tab = tabs.value.find(item => item.id === id)
-  if (tab?.connection) selectedId.value = tab.connection
-}
-
-async function closeTabs(ids) {
-  context.value = null
-  const closing = tabs.value.filter(tab => tab.kind !== 'home' && ids.includes(tab.id))
-  if (await confirmDiscard(closing)) removeTabs(closing)
-}
-
-function closeTab(id) {
-  return closeTabs([id])
-}
-
-function removeTabs(closing) {
-  const removed = new Set(closing)
-  const index = tabs.value.findIndex(tab => removed.has(tab) && tab.id === activeId.value)
-  const pivot = index < 0 ? tabs.value.findIndex(tab => removed.has(tab)) : index
-  if (pivot < 0) return
-  const neighbour = tabs.value.slice(0, pivot).findLast(tab => !removed.has(tab))
-    ?? tabs.value.slice(pivot + 1).find(tab => !removed.has(tab))
-  tabs.value = tabs.value.filter(tab => !removed.has(tab))
-  if (index >= 0 && neighbour) activateTab(neighbour.id)
-  focusTabId.value = neighbour?.id || null
-}
-
-/** Clear a focus request only after WorkspaceTabs has focused its target. */
-function databaseTabs(id, db, keys) {
-  return tabs.value.filter(tab => tab.kind === 'key' && tab.connection === id && tab.db === db && (!keys || keys.has(identity(tab.key))))
-}
-
-function clearTabFocus(id) {
-  if (focusTabId.value === id) focusTabId.value = null
-}
-
 /** Open a key tab scoped to the exact database and raw bytes selected in the sidebar. */
 function openKey(key) {
   openTab({ kind: 'key', connection: selectedId.value, db: session.value.db, key })
@@ -625,18 +525,32 @@ async function exportKeys() {
 async function importKeys(event) {
   const file = event.target.files[0]
   event.target.value = ''
-  if (!file || !session.value || session.value.connecting || connection.value?.readOnly) return
+  if (!file || backupJob.value || !session.value || session.value.connecting || connection.value?.readOnly) return
   const id = selectedId.value
-  const db = session.value.db
+  const state = session.value
+  const db = state.db
+  let job
   try {
+    if (file.size > MAX_BACKUP_BYTES) throw new Error(tr('备份文件超过 ' + MAX_BACKUP_MB + ' MB，请拆分后再导入', 'Backup is larger than ' + MAX_BACKUP_MB + ' MB; split it before importing'))
     const entries = decodeBackup(await file.text())
     if (!await ask({ title: tr('导入键', 'Import keys'), text: 'DB ' + db + ' · ' + entries.length + tr(' 个键', ' keys') })) return
     const replace = await ask({ title: tr('覆盖已存在的键', 'Replace existing keys'), text: tr('取消将保留现有键，继续导入其他键。', 'Cancel keeps existing keys and imports the others.') })
-    const result = await call('Import', id, db, entries, Boolean(replace))
-    notify(tr('导入', 'Imported') + ' · ' + result.imported + (result.errors.length ? ' / ' + result.errors.slice(0, 3).join('\n') : ''), result.errors.length > 0)
-    if (sessions[id]?.db === db) await scan(id, true)
+    if (backupJob.value || sessions[id] !== state || state.closing) return
+    job = reactive({ processed: 0, imported: 0, total: entries.length, stopped: false })
+    backupJob.value = job
+    const result = await restoreBackup(entries, batch => call('Import', id, db, batch, Boolean(replace)),
+      () => job.stopped || sessions[id] !== state || state.closing,
+      progress => { job.processed = progress.processed; job.imported = progress.imported })
+    const label = result.processed < entries.length ? tr('导入已停止，已导入', 'Import stopped. Imported') : tr('已导入', 'Imported')
+    notify(label + ' · ' + result.imported + (result.failed ? ' / ' + result.errors.join('\n') : ''), result.failed > 0)
   } catch (error) {
-    notify(error, true)
+    const completed = job?.processed ? tr('已导入', 'Imported') + ' · ' + job.imported + '\n' : ''
+    notify(completed + describeError(error), true)
+  } finally {
+    if (job) {
+      backupJob.value = null
+      if (sessions[id] === state && state.db === db && !state.closing) void scan(id, true)
+    }
   }
 }
 
@@ -651,10 +565,61 @@ async function deleteKeys() {
   try {
     const result = await call('Delete', id, db, keys.map(asArg))
     if (!result.errors.length) removeTabs(closing)
-    notify(tr('已删除键', 'Keys deleted') + ' · ' + result.imported + (result.errors.length ? '\n' + result.errors[0] : ''), result.errors.length > 0)
+    notify(tr('已删除键', 'Keys deleted') + ' · ' + result.deleted + (result.errors.length ? '\n' + result.errors[0] : ''), result.errors.length > 0)
     if (sessions[id]?.db === db) await scan(id, true)
   } catch (error) {
     notify(error, true)
+  }
+}
+
+/** Apply a TTL or transfer selected keys after validating the original session and destination. */
+async function batchOperation(action) {
+  context.value = null
+  const state = session.value
+  const keys = selectedKeys.value
+  if (!state || state.connecting || state.closing || !keys.length || connection.value?.readOnly || batchBusy.value) return
+  const id = selectedId.value
+  const db = state.db
+  const ttl = action === 'ttl'
+  const move = action === 'move'
+  const count = keys.length + tr(' 个键', ' keys')
+  const databases = state.info.databases.filter(target => target !== db)
+  if (!ttl && !databases.length) return
+  const raw = await ask({
+    title: ttl ? tr('批量更新 TTL', 'Set TTL for selected keys') : move ? tr('移动所选键', 'Move selected keys') : tr('复制所选键', 'Copy selected keys'),
+    text: 'DB ' + db + ' · ' + count + '\n' + (ttl
+      ? tr('输入秒数，-1 为永久，0 为立即过期。', 'Enter seconds. Use -1 to remove expiry or 0 to expire immediately.')
+      : tr('输入目标数据库编号。已存在的同名键会跳过。可用目标 ', 'Enter a destination database. Existing keys are skipped. Available targets: ') + databases.join(', ')),
+    input: true,
+    value: ttl ? '' : String(databases[0]),
+    danger: move,
+  })
+  if (raw === null) return
+  const value = Number(raw.trim())
+  if (!/^-?\d+$/.test(raw.trim()) || !Number.isSafeInteger(value) ||
+      (ttl ? value < -1 || value > 2147483647 : !databases.includes(value))) {
+    return notify(tr('请输入有效的 TTL 或目标数据库编号', 'Enter a valid TTL or destination database'), true)
+  }
+  const removesKeys = move || (ttl && value === 0)
+  const closing = removesKeys ? databaseTabs(id, db, new Set(keys.map(identity))) : []
+  if (ttl && value === 0 && !await ask({ title: tr('立即过期所选键', 'Expire selected keys immediately'), text: 'DB ' + db + ' · ' + count, danger: true })) return
+  if (!await confirmDiscard(closing) || sessions[id] !== state || state.closing || batchBusy.value) return
+
+  batchBusy.value = true
+  try {
+    const args = keys.map(asArg)
+    const result = ttl ? await call('SetBatchTTL', id, db, args, value) : await call('TransferKeys', id, db, args, value, move)
+    if (removesKeys) {
+      const changed = new Set((result.changed ?? []).map(index => identity(keys[index])))
+      removeTabs(closing.filter(tab => changed.has(identity(tab.key))))
+    }
+    const skipped = result.skipped ? ' · ' + tr('跳过', 'Skipped') + ' ' + result.skipped : ''
+    notify(tr('已处理', 'Updated') + ' · ' + result.affected + skipped + (result.errors.length ? '\n' + result.errors[0] : ''), result.errors.length > 0)
+    if (sessions[id] === state && (state.db === db || (!ttl && state.db === value))) void scan(id, true)
+  } catch (error) {
+    notify(error, true)
+  } finally {
+    batchBusy.value = false
   }
 }
 
@@ -696,10 +661,27 @@ function menu(event, kind, value) {
 
 /** Keep the two-panel layout usable while resizing the left pane. */
 function resize(event) {
+  if (!event.isPrimary || event.button !== 0) return
   const grip = event.currentTarget
   grip.setPointerCapture(event.pointerId)
-  grip.onpointermove = move => { settings.sidebar = clampSidebar(move.clientX / (settings.zoom / 100)) }
-  grip.onlostpointercapture = () => { grip.onpointermove = null }
+  let next
+  let frame = 0
+  grip.onpointermove = move => {
+    if (move.pointerId !== event.pointerId) return
+    next = clampSidebar(move.clientX / (settings.zoom / 100))
+    if (frame) return
+    frame = requestAnimationFrame(() => {
+      sidebarPreview.value = next
+      frame = 0
+    })
+  }
+  grip.onlostpointercapture = () => {
+    cancelAnimationFrame(frame)
+    if (next !== undefined) settings.sidebar = next
+    sidebarPreview.value = null
+    grip.onpointermove = null
+    grip.onlostpointercapture = null
+  }
 }
 
 function clampSidebar(width) {
@@ -740,7 +722,11 @@ async function finishWindowClose(toTray) {
   closeBusy.value = true
   try {
     if (toTray) await desktopCall('MinimiseToTray', tr('打开 RedisPal', 'Open RedisPal'), tr('退出 RedisPal', 'Quit RedisPal'))
-    else await Application.Quit()
+    else {
+      await workspace.ready
+      workspace.flush()
+      await Application.Quit()
+    }
     closePrompt.value = false
   } catch (error) {
     notify(error, true)
@@ -777,14 +763,14 @@ onMounted(async () => {
   stopCloseListener = Events.On('redispal:close-requested', confirmWindowClose)
   stopTrayQuitListener = Events.On('redispal:tray-quit-requested', () => finishWindowClose(false))
   desktopCall('ReadyForCloseRequests').then(pending => { if (pending) confirmWindowClose() }).catch(error => notify(error, true))
-  startUpdateChecks().catch(() => {})
   try {
     const launch = await call('Startup')
     if (launch?.connection?.addr) {
       const item = normalizeConnections([{ ...launch.connection, name: launch.name, separator: launch.separator }]).connections[0]
-      item.temporary = !launch.save
-      connections.value.push(item)
-      await connect(item)
+      if (launch.save) await saveConnection(item)
+      else connections.value.push({ ...item, temporary: true })
+      const profile = connections.value.find(connection => connection.id === item.id)
+      if (profile) await connect(profile)
     }
   } catch (error) {
     notify(error, true)
@@ -797,14 +783,13 @@ onUnmounted(() => {
   stopCloseListener?.()
   stopTrayQuitListener?.()
   clearTimeout(messageTimer)
-  clearInterval(updateTimer)
 })
 </script>
 
 <template>
   <NConfigProvider abstract :theme="palette === 'dark' ? darkTheme : null" :theme-overrides="activeTheme.naive" :locale="settings.language === 'zh' ? zhCN : enUS">
   <div class="app" :data-theme="palette" :data-scheme="settings.scheme"
-    :style="{ ...activeTheme.css, '--sidebar-width': clampSidebar(settings.sidebar) + 'px', '--ui-scale': settings.zoom / 100, '--workspace-font': settings.font || undefined }"
+    :style="{ ...activeTheme.css, '--sidebar-width': clampSidebar(sidebarPreview ?? settings.sidebar) + 'px', '--ui-scale': settings.zoom / 100, '--workspace-font': settings.font || undefined }"
     @click="context = null">
     <WorkspaceSidebar v-model:mode="sidebarMode" :connected="Boolean(session && !session.connecting)" @tool="kind => openTool(kind, kind === 'cli')">
       <template #header>
@@ -890,8 +875,11 @@ onUnmounted(() => {
             {{ session.selected.size ? tr('取消全选', 'Clear selection') : tr('全选已加载', 'Select loaded keys') }}
           </NButton>
           <span>{{ session.selected.size }}</span>
+          <NButton size="small" quaternary class="icon flat" :aria-label="tr('批量操作', 'Batch actions')" aria-haspopup="menu"
+            :aria-expanded="context?.kind === 'batch'" :disabled="!session.selected.size || connection.readOnly || batchBusy"
+            @click.stop="menu($event, 'batch')"><Ellipsis :size="16" /></NButton>
           <NButton size="small" quaternary class="icon flat" :title="tr('导出键', 'Export keys')" :disabled="!session.selected.size" @click="exportKeys"><Download :size="15" /></NButton>
-          <NButton size="small" quaternary type="error" class="icon flat danger" :title="tr('批量删除键', 'Delete selected keys')" :disabled="!session.selected.size || connection.readOnly" @click="deleteKeys"><Trash2 :size="15" /></NButton>
+          <NButton size="small" quaternary type="error" class="icon flat danger" :title="tr('批量删除键', 'Delete selected keys')" :disabled="!session.selected.size || connection.readOnly || batchBusy" @click="deleteKeys"><Trash2 :size="15" /></NButton>
         </div>
         <div class="key-scroll">
           <KeyTree :nodes="session.keyIndex?.nodes" :keys="session.keyIndex ? undefined : session.keys"
@@ -905,9 +893,12 @@ onUnmounted(() => {
             <NButton size="small" disabled>{{ tr('正在扫描…', 'Scanning…') }}</NButton>
             <NButton size="small" @click="stopScan">{{ tr('停止加载', 'Stop loading') }}</NButton>
           </template>
+          <template v-else-if="keyLoadCapped">
+            <span class="load-cap">{{ tr('已加载 ' + MAX_LOADED_KEYS.toLocaleString() + ' 个键（上限），请使用搜索缩小范围', 'Loaded ' + MAX_LOADED_KEYS.toLocaleString() + ' keys (limit); narrow the search') }}</span>
+          </template>
           <template v-else>
             <NButton size="small" @click="scan(selectedId)">{{ tr('加载更多', 'Load more') }}</NButton>
-            <NButton size="small" @click="scan(selectedId, false, true)">{{ tr('全部加载', 'Load all') }}</NButton>
+            <NButton size="small" :title="tr('最多加载 ' + MAX_LOADED_KEYS.toLocaleString() + ' 个键', 'Loads at most ' + MAX_LOADED_KEYS.toLocaleString() + ' keys')" @click="scan(selectedId, false, true)">{{ tr('全部加载', 'Load all') }}</NButton>
           </template>
         </div>
       </template>
@@ -927,7 +918,7 @@ onUnmounted(() => {
       </template>
     </WorkspaceSidebar>
     <div class="resize-grip" role="separator" aria-orientation="vertical" aria-controls="workspace-sidebar" tabindex="0"
-      :aria-label="tr('调整侧栏宽度', 'Resize sidebar')" :aria-valuemin="224" :aria-valuemax="sidebarMax" :aria-valuenow="clampSidebar(settings.sidebar)"
+      :aria-label="tr('调整侧栏宽度', 'Resize sidebar')" :aria-valuemin="224" :aria-valuemax="sidebarMax" :aria-valuenow="clampSidebar(sidebarPreview ?? settings.sidebar)"
       @pointerdown.prevent="resize" @keydown="resizeByKey"></div>
     <main class="workbench">
       <WorkspaceTabs :tabs="tabs" :active-id="activeId" :focus-tab-id="focusTabId" :names="tabNames"
@@ -1015,6 +1006,11 @@ onUnmounted(() => {
         <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" :disabled="connection.readOnly" @click="context = null; backupInput.click()">{{ tr('导入键', 'Import keys') }}</NButton>
         <NButton size="small" role="menuitem" tabindex="-1" quaternary type="error" class="flat danger" :disabled="connection.readOnly" @click="flushDatabase">{{ tr('清空数据库', 'Flush database') }}</NButton>
       </template>
+      <template v-else-if="context.kind === 'batch'">
+        <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" @click="batchOperation('ttl')">{{ tr('设置 TTL', 'Set TTL') }}</NButton>
+        <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" :disabled="!(session?.info?.databases.length > 1)" @click="batchOperation('copy')">{{ tr('复制到其他数据库', 'Copy to another database') }}</NButton>
+        <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" :disabled="!(session?.info?.databases.length > 1)" @click="batchOperation('move')">{{ tr('移动到其他数据库', 'Move to another database') }}</NButton>
+      </template>
       <template v-else-if="context.kind === 'tab'">
         <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" :disabled="context.value.kind === 'home'" @click="closeTab(context.value.id)">{{ tr('关闭标签', 'Close tab') }}</NButton>
         <NButton size="small" role="menuitem" tabindex="-1" quaternary class="flat" @click="closeTabs(tabs.filter(tab => tab.id !== context.value.id).map(tab => tab.id))">{{ tr('关闭其他标签', 'Close other tabs') }}</NButton>
@@ -1022,8 +1018,8 @@ onUnmounted(() => {
       </template>
     </WorkspaceMenu>
 
-    <ConnectionDialog v-if="connectionDialog" :initial="connectionDialog.initial" :editing="connectionDialog.editing" :groups="groups" @save="saveConnection" @close="connectionDialog = null" />
-    <SettingsDialog v-if="settingsOpen" :settings="settings" :palette="palette" :key-page-sizes="keyPageSizes" @close="settingsOpen = false" />
+    <ConnectionDialog v-if="connectionDialog" :initial="connectionDialog.initial" :editing="connectionDialog.editing" :groups="groups" :saving="savingConnection" @save="saveConnection" @close="connectionDialog = null" />
+    <SettingsDialog v-if="settingsOpen" :settings="settings" :palette="palette" :key-page-sizes="KEY_PAGE_SIZES" @close="settingsOpen = false" />
     <HelpDialog v-if="helpSection" :section="helpSection" :release="releaseConfig" :available-update="availableUpdate"
       :update-feedback="updateFeedback" :update-title="updateTitle" :update-action="updateAction" :checking="checkingUpdates" :updating="updating"
       @check="checkForUpdate(true)" @apply-update="openUpdate" @dismiss-update="dismissUpdate"
@@ -1033,7 +1029,11 @@ onUnmounted(() => {
       <template #default="{ requestClose, titleId, descriptionId }">
         <form class="modal small-modal" role="dialog" aria-modal="true" :aria-labelledby="titleId" :aria-describedby="descriptionId" @submit.prevent="answer(true)">
           <header class="modal-header"><h2 :id="titleId">{{ question.title }}</h2></header>
-          <div class="modal-body"><p v-if="question.text" :id="descriptionId">{{ question.text }}</p><NInput v-if="question.input" v-model:value="question.value" :input-props="{ 'aria-label': question.title, autofocus: true }" /></div>
+          <div class="modal-body">
+            <p v-if="question.text" :id="descriptionId">{{ question.text }}</p>
+            <NInput v-if="question.input" v-model:value="question.value" :input-props="{ 'aria-label': question.title, autofocus: true }" />
+            <label v-if="question.checkbox" class="check-label"><input v-model="question.checked" type="checkbox"> {{ question.checkbox }}</label>
+          </div>
           <footer class="modal-footer end"><NButton size="small" @click="requestClose">{{ tr('取消', 'Cancel') }}</NButton>
             <NButton :type="question.danger ? 'error' : 'primary'" attr-type="submit">{{ question.confirmLabel || tr('确认', 'Confirm') }}</NButton></footer>
         </form>
@@ -1052,7 +1052,11 @@ onUnmounted(() => {
         </section>
       </template>
     </WorkspaceDialog>
-    <div v-if="message" class="toast" :class="{ error: message.error }" role="status">
+    <div v-if="backupJob" class="toast" role="status">
+      <span>{{ backupJob.stopped ? tr('正在完成当前批次…', 'Finishing the current batch…') : tr('正在导入键', 'Importing keys') }} · {{ backupJob.processed }} / {{ backupJob.total }}</span>
+      <NButton size="small" :disabled="backupJob.stopped" @click="backupJob.stopped = true">{{ tr('停止导入', 'Stop import') }}</NButton>
+    </div>
+    <div v-else-if="message" class="toast" :class="{ error: message.error }" role="status">
       <span>{{ message.text }}</span>
       <NButton size="small" quaternary class="flat icon" :aria-label="tr('关闭提示', 'Dismiss notification')" @click="message = null"><X :size="16" /></NButton>
     </div>

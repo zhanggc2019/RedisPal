@@ -109,7 +109,7 @@ func TestRedisTools(t *testing.T) {
 	}
 	_ = runStrings(t, service, "tools", 0, "SLOWLOG", "GET", "1")
 	result, err := service.Delete(ctx, "tools", 0, []Argument{{Text: key}, {Hex: "invalid"}, {Text: key + ":missing"}})
-	if err != nil || result.Imported != 1 || len(result.Errors) != 1 {
+	if err != nil || result.Deleted != 1 || len(result.Errors) != 1 {
 		t.Fatalf("delete: %+v %v", result, err)
 	}
 }
@@ -133,30 +133,46 @@ func TestRedisTopologies(t *testing.T) {
 			if item.mode == "sentinel" {
 				db = 2
 			}
-			key := fmt.Sprintf("ardm-wails-topology:%d", time.Now().UnixNano())
-			defer runStrings(t, service, item.mode, db, "DEL", key)
-			runStrings(t, service, item.mode, db, "SET", key, "redis", "EX", "120")
+			prefix := fmt.Sprintf("ardm-wails-topology:%d:", time.Now().UnixNano())
+			keys := []Argument{{Text: prefix + "{a}"}, {Text: prefix + "{b}"}}
+			for _, key := range keys {
+				defer runStrings(t, service, item.mode, db, "DEL", key.Text)
+				runStrings(t, service, item.mode, db, "SET", key.Text, "redis", "EX", "120")
+			}
 			info, err := service.Info(ctx, item.mode, db)
 			if err != nil || info.Size < 1 || info.Cluster != (item.mode == "cluster") {
 				t.Fatalf("info: size=%d cluster=%v %v", info.Size, info.Cluster, err)
 			}
-			page, err := service.Scan(ctx, item.mode, db, key, "", false, 1000)
-			if err != nil || len(page.Keys) != 1 {
-				t.Fatalf("scan: %+v %v", page, err)
+			matches := 0
+			for cursor := ""; ; {
+				page, err := service.Scan(ctx, item.mode, db, prefix+"*", cursor, false, 1000)
+				if err != nil {
+					t.Fatal(err)
+				}
+				matches += len(page.Keys)
+				cursor = page.Cursor
+				if cursor == "" {
+					break
+				}
 			}
-			backup, err := service.Export(ctx, item.mode, db, []Argument{{Text: key}})
-			if err != nil || len(backup) != 1 {
+			if matches != len(keys) {
+				t.Fatalf("scan matched %d keys, want %d", matches, len(keys))
+			}
+			backup, err := service.Export(ctx, item.mode, db, keys)
+			if err != nil || len(backup) != len(keys) {
 				t.Fatalf("export: %+v %v", backup, err)
 			}
-			runStrings(t, service, item.mode, db, "DEL", key)
-			if result, err := service.Import(ctx, item.mode, db, backup, true); err != nil || result.Imported != 1 {
+			if result, err := service.Delete(ctx, item.mode, db, keys); err != nil || result.Deleted != len(keys) {
+				t.Fatalf("delete: %+v %v", result, err)
+			}
+			if result, err := service.Import(ctx, item.mode, db, backup, true); err != nil || result.Imported != len(keys) {
 				t.Fatalf("restore: %+v %v", result, err)
 			}
 			if item.mode == "cluster" {
 				if _, _, err := service.client(item.mode, 1); err == nil {
 					t.Fatal("cluster selected nonzero database")
 				}
-			} else if got := runStrings(t, service, item.mode, 0, "GET", key); got != nil {
+			} else if got := runStrings(t, service, item.mode, 0, "GET", keys[0].Text); got != nil {
 				t.Fatal("database 2 key also appeared in database 0")
 			}
 		})

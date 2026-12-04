@@ -39,9 +39,40 @@ type LogEntry struct {
 type Service struct {
 	mu       sync.RWMutex
 	sessions map[string]*session
-	logs     []LogEntry
+	logs     [1000]LogEntry
+	logNext  int
+	logCount int
 	feeds    map[string]*feed
 	startup  *LaunchProfile
+	secrets  *SecretStore
+}
+
+// NewWorkspaceService connects saved references to the desktop credential store.
+func NewWorkspaceService(startup *LaunchProfile, secrets *SecretStore) *Service {
+	service := NewService(startup)
+	service.secrets = secrets
+	return service
+}
+
+// resolveCredentials keeps normal connection attempts from returning passwords to the WebView.
+func (s *Service) resolveCredentials(options Connection) (Connection, error) {
+	if options.SecretRef == "" {
+		return options, nil
+	}
+	if s.secrets == nil {
+		return options, errors.New("the OS credential store is unavailable")
+	}
+	secrets, err := s.secrets.Load(options.SecretRef)
+	if err != nil {
+		return options, err
+	}
+	options.Password = secrets.Password
+	options.SentinelPassword = secrets.SentinelPassword
+	options.SSHPassword = secrets.SSHPassword
+	options.SSHPassphrase = secrets.SSHPassphrase
+	options.SSHKey = secrets.SSHKey
+	options.TLSKey = secrets.TLSKey
+	return options, nil
 }
 
 // NewService makes an independent service for a desktop window or test.
@@ -90,6 +121,10 @@ func (s *Service) Test(ctx context.Context, options Connection) error {
 func (s *Service) Connect(ctx context.Context, id string, options Connection) error {
 	if id == "" {
 		return errors.New("connection ID is required")
+	}
+	options, err := s.resolveCredentials(options)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -272,11 +307,9 @@ func (s *Service) recordCommand(id string, db int, command string, start time.Ti
 		entry.Error = err.Error()
 	}
 	s.mu.Lock()
-	if len(s.logs) == 1000 {
-		copy(s.logs, s.logs[1:])
-		s.logs = s.logs[:999]
-	}
-	s.logs = append(s.logs, entry)
+	s.logs[s.logNext] = entry
+	s.logNext = (s.logNext + 1) % len(s.logs)
+	s.logCount = min(s.logCount+1, len(s.logs))
 	s.mu.Unlock()
 }
 
@@ -284,8 +317,11 @@ func (s *Service) recordCommand(id string, db int, command string, start time.Ti
 func (s *Service) Logs() []LogEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	logs := append([]LogEntry{}, s.logs...)
-	slices.Reverse(logs)
+	logs := make([]LogEntry, s.logCount)
+	for i := range logs {
+		index := (s.logNext + len(s.logs) - 1 - i) % len(s.logs)
+		logs[i] = s.logs[index]
+	}
 	return logs
 }
 
@@ -293,5 +329,6 @@ func (s *Service) Logs() []LogEntry {
 func (s *Service) ClearLogs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.logs = nil
+	clear(s.logs[:])
+	s.logCount, s.logNext = 0, 0
 }

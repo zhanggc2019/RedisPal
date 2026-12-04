@@ -23,6 +23,7 @@ type Connection struct {
 	Addr             string `json:"addr"`
 	Username         string `json:"username"`
 	Password         string `json:"password"`
+	SecretRef        string `json:"secretRef,omitempty"`
 	Mode             string `json:"mode"`
 	SentinelMaster   string `json:"sentinelMaster"`
 	SentinelUsername string `json:"sentinelUsername"`

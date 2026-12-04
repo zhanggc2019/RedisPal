@@ -2,6 +2,7 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { Activity, Clock3, Download, HardDrive, RefreshCw, Settings, Trash2 } from '@lucide/vue'
 import { call } from './api.js'
+import { MAX_LOADED_KEYS } from './config.js'
 import { asArg, display, download, identity } from './model.js'
 import { pretty } from './formats.js'
 import SlowLogSettings from './SlowLogSettings.vue'
@@ -55,6 +56,10 @@ const scope = computed(() => props.tab.kind === 'logs' && database.value === 'al
 const memoryPattern = computed(() => query.value.trim() || '*')
 const resultPattern = ref('')
 const memoryProgress = ref(null)
+const memoryTop = ref(1000)
+const stopMemory = ref(false)
+const memoryPartial = ref('')
+const maxMemoryPages = 2000
 const memoryProgressText = computed(() => {
   const { pages, matched, measured } = memoryProgress.value
   return tr(
@@ -102,6 +107,7 @@ async function refresh(reloadNodes = false) {
 
 /** Walk filtered SCAN pages, measure each unique key, and sort by memory use. */
 async function memory() {
+  stopMemory.value = false
   memoryProgress.value = { pages: 0, matched: 0, measured: 0, measuring: false }
   const progress = memoryProgress.value
   const seen = new Set()
@@ -110,15 +116,22 @@ async function memory() {
   const { db } = props.tab
   const { id } = props.connection
   let cursor = ''
+  let limitReached = false
   do {
     const page = await call('Scan', id, db, pattern, cursor, false, 400)
     if (disposed) return
-    const keys = page.keys.filter(key => {
+    if (stopMemory.value) break
+    const keys = []
+    for (const key of page.keys) {
       const value = identity(key)
-      if (seen.has(value)) return false
+      if (seen.has(value)) continue
+      if (seen.size === MAX_LOADED_KEYS) {
+        limitReached = true
+        break
+      }
       seen.add(value)
-      return true
-    })
+      keys.push(key)
+    }
     progress.pages++
     progress.matched += keys.length
     if (keys.length) {
@@ -130,7 +143,8 @@ async function memory() {
       progress.measuring = false
     }
     cursor = page.cursor
-  } while (cursor)
+  } while (cursor && !stopMemory.value && seen.size < MAX_LOADED_KEYS && progress.pages < maxMemoryPages)
+  memoryPartial.value = stopMemory.value ? 'stopped' : limitReached || cursor ? 'limit' : ''
   raw.value = results.sort((a, b) => b.bytes - a.bytes)
   resultPattern.value = pattern
   finished.value = true
@@ -195,6 +209,12 @@ watch([autoInterval, () => props.visible], ([seconds, visible], _, onCleanup) =>
             :placeholder="tab.kind === 'memory' ? tr('键模式，例如 session:*', 'Key pattern, e.g. session:*') : tr('筛选命令', 'Filter commands')"
             :input-props="{ id: filterId, spellcheck: false }" />
         </div>
+        <label v-if="tab.kind === 'memory'" class="tool-filter">
+          {{ tr('显示前 N 个键', 'Show largest keys') }}
+          <select v-model.number="memoryTop">
+            <option v-for="count in [50, 100, 500, 1000]" :key="count" :value="count">{{ count }}</option>
+          </select>
+        </label>
         <label v-if="tab.kind === 'logs'" class="tool-filter">
           {{ tr('数据库范围', 'Database scope') }}
           <select v-model="database">
@@ -215,6 +235,7 @@ watch([autoInterval, () => props.visible], ([seconds, visible], _, onCleanup) =>
         </label>
       </template>
       <NButton size="small" type="primary" attr-type="submit" v-if="tab.kind !== 'logs'" class="primary" :disabled="busy || clearing">{{ tab.kind === 'memory' ? tr('开始分析', 'Analyze') : tr('查询', 'Query') }}</NButton>
+      <NButton v-if="tab.kind === 'memory' && busy" size="small" :disabled="stopMemory" @click="stopMemory = true">{{ tr('停止分析', 'Stop analysis') }}</NButton>
       <span v-if="finished" class="muted">{{ raw.length }} {{ tr('个键', 'keys') }} · {{ formatBytes(total) }}</span>
     </form>
     <StatusNotice v-if="tab.kind === 'slow' && connection.readOnly" tone="info" :text="tr('只读连接', 'Read-only connection')" />
@@ -225,6 +246,8 @@ watch([autoInterval, () => props.visible], ([seconds, visible], _, onCleanup) =>
     <StatusNotice v-else-if="busy && tab.kind !== 'memory'" tone="info" :text="tr('正在加载日志…', 'Loading logs…')" />
     <StatusNotice v-if="staleMemory" tone="stale" :text="error || tr('键模式已更改。', 'The key pattern has changed.')" @retry="refresh()" />
     <StatusNotice v-else-if="error" :tone="found.length ? 'stale' : 'error'" :title="tr('查询失败', 'Query failed')" :text="error" retry @retry="refresh(true)" />
+    <StatusNotice v-if="tab.kind === 'memory' && !busy && !staleMemory && memoryPartial" tone="info"
+      :text="memoryPartial === 'stopped' ? tr('分析已停止，以下为已测量的结果。', 'Analysis stopped. Results cover the measured keys.') : tr('已达到分析上限，可缩小键模式继续。以下为已测量的结果。', 'Analysis reached its limit. Narrow the key pattern to refine the measured results.')" />
     <EmptyState v-if="!found.length && !busy && !error && !clearing && !staleMemory" compact>
       {{ tab.kind === 'memory' && !finished ? tr('输入键模式并开始分析。', 'Enter a key pattern and run the analysis.') : tr('无结果', 'No results') }}
     </EmptyState>
@@ -236,7 +259,7 @@ watch([autoInterval, () => props.visible], ([seconds, visible], _, onCleanup) =>
           <tr v-else><th>{{ tr('时间', 'Time') }}</th><th>DB</th><th>{{ tr('命令', 'Command') }}</th><th>{{ tr('耗时（ms）', 'Duration (ms)') }}</th><th>{{ tr('结果', 'Result') }}</th></tr>
         </thead>
         <tbody>
-          <template v-if="tab.kind === 'memory'"><tr v-for="row in found.slice(0, 1000)" :key="identity(row.key)"><td class="mono">{{ display(row.key) }}</td><td>{{ formatBytes(row.bytes) }}</td></tr></template>
+          <template v-if="tab.kind === 'memory'"><tr v-for="row in found.slice(0, memoryTop)" :key="identity(row.key)"><td class="mono">{{ display(row.key) }}</td><td>{{ formatBytes(row.bytes) }}</td></tr></template>
           <template v-else-if="tab.kind === 'slow'">
             <tr v-for="row in slowRows" :key="row.id">
               <td :title="String(row.id)">{{ row.id }}</td>
@@ -251,7 +274,7 @@ watch([autoInterval, () => props.visible], ([seconds, visible], _, onCleanup) =>
         </tbody>
       </NTable>
     </div>
-    <p v-if="tab.kind === 'memory' && found.length > 1000" class="muted">{{ tr('显示内存占用最高的 1000 个键。导出可查看全部结果。', 'Showing the 1,000 largest keys. Export for the full result.') }}</p>
+    <p v-if="tab.kind === 'memory' && found.length > memoryTop" class="muted">{{ tr('可导出全部已测量结果。', 'Export includes all measured keys.') }}</p>
     <SlowLogSettings v-if="settingsNode !== null" :tab="tab" :connection="connection" :node="settingsNode" @close="settingsNode = null" />
   </div>
 </template>

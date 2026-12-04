@@ -1,0 +1,16 @@
+export default {
+  'updates.ready': '更新已就绪，重启后生效',
+  'updates.downloading': '正在下载并验证更新…',
+  'updates.available': '发现新版本',
+  'updates.restart': '立即重启',
+  'updates.install': '安装更新',
+  'updates.download': '查看并下载',
+  'updates.current': '当前已是最新版本',
+  'updates.checkError': '检查更新失败',
+  'updates.applyError': '更新失败',
+  'workspace.saveError': '无法保存工作区',
+  'workspace.export': '导出连接',
+  'workspace.exportDetails': '连接配置默认不包含凭据。勾选后，密码、私钥和口令将以明文写入文件，请妥善保管。',
+  'workspace.exportSecrets': '包含凭据（不加密）',
+  'workspace.exportConfirm': '导出',
+}

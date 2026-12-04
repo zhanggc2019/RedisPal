@@ -3,7 +3,7 @@ name: RedisPal CI and Release
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*.*.*']
 
 permissions:
@@ -14,6 +14,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  go:
+    name: Windows static checks and coverage
+    runs-on: windows-latest
+    if: github.event.deleted != true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the embedded frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Vet
+        run: go vet . ./internal/...
+      - name: Test with coverage
+        run: go test -count=1 '-coverprofile=coverage.out' . ./internal/...
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: go-coverage
+          path: coverage.out
+          if-no-files-found: error
+
   test:
     runs-on: ubuntu-latest
     if: github.event.deleted != true
@@ -43,6 +76,7 @@ jobs:
         run: |
           node --test .github/scripts/release-version.test.mjs .github/scripts/release-notes.test.mjs
           npm --prefix frontend ci
+          npm --prefix frontend run lint
           npm --prefix frontend test
       - name: Test the Redis service against Redis
         shell: bash
@@ -62,7 +96,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    needs: test
+    needs: [go, test]
     if: github.ref_type == 'tag' && github.event.created
     env:
       APP_VERSION: ${{ needs.test.outputs.version }}
@@ -111,7 +145,7 @@ jobs:
           Copy-Item -LiteralPath bin/RedisPal.exe -Destination release/RedisPal-windows-x64.exe
           Copy-Item -LiteralPath bin/RedisPal-windows-x64-setup.exe -Destination release/RedisPal-windows-x64-setup.exe
       - name: Test the Windows application and release checker
-        run: go test ./...
+        run: go test . ./internal/...
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: RedisPal-${{ needs.test.outputs.tag }}-windows-x64

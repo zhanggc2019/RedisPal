@@ -1,7 +1,9 @@
 <script setup>
 import { computed, inject, onMounted, onUnmounted, reactive, ref, shallowRef, useId, watch } from 'vue'
-import { ChevronRight, Clock3, Copy, Download, Info, KeyRound, Pencil, Plus, RefreshCw, Save, Search, Trash2, X } from '@lucide/vue'
+import { ChevronRight, Copy, Download, Info, KeyRound, Pencil, Plus, RefreshCw, Save, Search, Trash2, X } from '@lucide/vue'
+import CollectionTable from './components/CollectionTable.vue'
 import IconButton from './components/IconButton.vue'
+import KeyMetaBar from './components/KeyMetaBar.vue'
 import PanelHeader from './components/PanelHeader.vue'
 import StatusNotice from './components/StatusNotice.vue'
 import { call, Clipboard, command } from './api.js'
@@ -30,9 +32,7 @@ const newValue = ref('')
 const type = computed(() => isNew ? newType.value : snapshot.value?.type ?? '')
 const value = computed(() => isNew ? newValue.value : snapshot.value?.value ?? null)
 const rows = computed(() => snapshot.value?.rows ?? [])
-const count = computed(() => snapshot.value?.count ?? null)
 const next = computed(() => snapshot.value?.next ?? null)
-const memory = computed(() => snapshot.value?.memory ?? null)
 const loading = ref(!isNew)
 const saving = ref(false)
 const lockInputs = ref(false)
@@ -155,7 +155,8 @@ async function load() {
     if (expected !== revision) return
     const changed = () => new Error(tr('读取期间键已发生变化，请重试。', 'The key changed during refresh. Retry to load it again.'))
     if ((kind === 'none') !== (seconds === -2)) throw changed()
-    const data = { type: kind, ttl: seconds, memory: bytes, value: null, count: null, rows: [], next: null, query }
+    const expiresAt = seconds >= 0 ? Date.now() + seconds * 1000 : null
+    const data = { type: kind, ttl: seconds, expiresAt, memory: bytes, value: null, count: null, rows: [], next: null, query }
     if (scalar(kind)) {
       data.value = await run(kind === 'string' ? 'GET' : 'JSON.GET', key)
       if (data.value == null) throw changed()
@@ -599,18 +600,8 @@ onUnmounted(() => {
 
     <template v-else>
       <StatusNotice v-if="freshness === 'stale' || freshness === 'error'" :tone="freshness" :text="error" retry @retry="refreshKey" />
-      <div v-if="snapshot" class="key-metadata">
-        <time class="muted" :datetime="lastSuccess.toISOString()">{{ tr('最后成功读取', 'Last successful read') }} {{ lastSuccess.toLocaleTimeString() }}</time>
-        <template v-if="type !== 'none'">
-          <span class="type-pill" :data-type="type">{{ typeName(type) }}</span>
-          <span v-if="memory !== null" class="muted">{{ memory.toLocaleString() }} B</span>
-          <span v-if="count !== null" class="muted">{{ count.toLocaleString() }} {{ tr('条', 'entries') }}</span>
-          <span class="spacer"></span>
-          <label class="ttl-field"><Clock3 :size="15" aria-hidden="true" />TTL <input v-model.number="ttl" type="number" min="-1" aria-label="TTL" :readonly="!writable || lockInputs" @keydown.enter.prevent="saveTTL"></label>
-          <NButton size="small" :disabled="!canWrite" @click="saveTTL">{{ tr('更新 TTL', 'Update TTL') }}</NButton>
-          <NButton size="small" :disabled="!canWrite" @click="copyKey">{{ tr('复制到…', 'Copy to…') }}</NButton>
-        </template>
-      </div>
+      <KeyMetaBar v-if="snapshot" v-model:ttl="ttl" :snapshot="snapshot" :visible="visible"
+        :writable="writable && !lockInputs" :can-write="canWrite" @save-ttl="saveTTL" @copy="copyKey" />
       <div v-if="freshness === 'loading' && !snapshot" class="empty-panel" role="status">{{ tr('正在读取键…', 'Reading key…') }}</div>
       <div v-if="type === 'none'" class="empty-panel">{{ tr('该键不存在或已过期。', 'This key is missing or expired.') }}</div>
       <div v-if="type || scalarType" class="key-main">
@@ -655,31 +646,9 @@ onUnmounted(() => {
             <NButton size="small" v-if="type === 'vectorset'" @click="similarity">{{ tr('相似度', 'Similarity') }}</NButton>
             <NButton size="small" :disabled="!canWrite" @click="showRow()"><Plus :size="16" />{{ tr('添加条目', 'Add entry') }}</NButton>
           </form>
-          <div class="table-wrap">
-            <NTable size="small" :bordered="false" class="data-table">
-              <thead><tr>
-                <th v-if="hasField">{{ tr('字段 / 元素', 'Field / element') }}</th>
-                <th v-if="hasIndex || type === 'list'">{{ tr('序号 / ID', 'Index / ID') }}</th>
-                <th v-if="type !== 'vectorset'">{{ tr('值', 'Value') }}</th>
-                <th v-if="type === 'zset'">{{ tr('分数', 'Score') }}</th><th class="row-ops">{{ tr('操作', 'Actions') }}</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="row in rows" :key="identity(row.field ?? row.index ?? row.value)">
-                  <td v-if="hasField" class="mono">{{ display(row.field) }}</td>
-                  <td v-if="hasIndex || type === 'list'" class="mono">{{ row.index }}</td>
-                  <td v-if="type !== 'vectorset'" class="table-value mono" :title="display(row.value)">{{ display(row.value) }}</td>
-                  <td v-if="type === 'zset'" class="mono">{{ row.score }}</td>
-                  <td class="row-ops">
-                    <IconButton :label="tr('查看条目', 'View entry')" :icon="Info" @click="showRow(row, true)" />
-                    <IconButton v-if="type !== 'stream'" :label="tr('编辑条目', 'Edit entry')" :icon="Pencil" :disabled="!canWrite" @click="showRow(row)" />
-                    <IconButton v-if="type === 'hash'" :label="fieldTTLLabel" :icon="Clock3" :disabled="!fresh || saving || guarding" @click="fieldTTL(row)" />
-                    <IconButton :label="tr('删除条目', 'Delete entry')" :icon="Trash2" :disabled="!canWrite" danger @click="deleteRow(row)" />
-                  </td>
-                </tr>
-                <tr v-if="!rows.length"><td colspan="5" class="empty-cell">{{ loading ? tr('正在加载…', 'Loading…') : tr('没有符合条件的条目', 'No matching entries') }}</td></tr>
-              </tbody>
-            </NTable>
-          </div>
+          <CollectionTable :type="type" :rows="rows" :loading="loading" :has-field="hasField" :has-index="hasIndex"
+            :can-write="canWrite" :field-ttl-label="fieldTTLLabel" :field-ttl-disabled="!fresh || saving || guarding"
+            @view="row => showRow(row, true)" @edit="showRow" @field-ttl="fieldTTL" @delete="deleteRow" />
           <div v-if="next !== null && !(type === 'stream' && streamLive)" class="form-actions"><NButton size="small" :disabled="!fresh || saving || guarding" @click="loadRows">{{ tr('加载更多', 'Load more') }}</NButton></div>
         </template>
         <p v-else-if="type && type !== 'none' && !scalar(type)" class="notice">{{ tr('可在命令行中操作此 Redis 类型。', 'Use the CLI to work with this Redis type.') }}</p>
@@ -730,9 +699,6 @@ onUnmounted(() => {
 <style scoped>
 .key-title {
   overflow-wrap: anywhere;
-}
-.key-metadata time {
-  flex-basis: 100%;
 }
 .row-query-label {
   display: grid;
