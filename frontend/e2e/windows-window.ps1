@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('main', 'message-windows', 'visible', 'close', 'tray-click')]
+    [ValidateSet('main', 'message-windows', 'visible', 'check-bounds', 'close', 'tray-click')]
     [string]$Action,
     [long]$Target
 )
@@ -10,6 +10,11 @@ using System;
 using System.Runtime.InteropServices;
 
 public static class DesktopTestWindow {
+    public struct Rect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+
     [DllImport("user32.dll", EntryPoint = "FindWindowExW", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
 
@@ -40,6 +45,14 @@ switch ($Action) {
         }
     }
     'visible' { [DesktopTestWindow]::IsWindowVisible($handle) }
+    'check-bounds' {
+        Add-Type -AssemblyName System.Windows.Forms
+        $rect = New-Object DesktopTestWindow+Rect
+        if (-not [DesktopTestWindow]::GetWindowRect($handle, [ref]$rect)) { throw 'GetWindowRect failed' }
+        $bounds = [System.Drawing.Rectangle]::FromLTRB($rect.Left, $rect.Top, $rect.Right, $rect.Bottom)
+        $workArea = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
+        if (-not $workArea.Contains($bounds)) { throw "Window $bounds extends outside work area $workArea" }
+    }
     'close' {
         if (-not [DesktopTestWindow]::PostMessage($handle, 0x0010, $zero, $zero)) { throw 'WM_CLOSE failed' }
     }

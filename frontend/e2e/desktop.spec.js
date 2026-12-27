@@ -386,6 +386,7 @@ test('desktop confirms close and can restore the same workspace from the Windows
       window = await nativeWindow('main', pid)
       return Number(window)
     }).toBeGreaterThan(0)
+    await nativeWindow('check-bounds', window)
     const before = (await nativeWindow('message-windows', pid)).split(/\s+/)
 
     const prompt = page.getByRole('dialog', { name: '关闭 RedisPal', exact: true })

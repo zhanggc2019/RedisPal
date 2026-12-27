@@ -77,11 +77,6 @@ func main() {
 	if configureUpdater(app) {
 		releaseUpdates.native = app.Updater
 	}
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title: appName, Width: 1260, Height: 780,
-		MinWidth: 860, MinHeight: 520, URL: "/",
-	})
-	desktopWindow.attach(app, window)
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}

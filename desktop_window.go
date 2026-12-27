@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -19,16 +20,38 @@ type DesktopWindow struct {
 	pending  atomic.Bool
 }
 
-// attach intercepts the native close command before Wails destroys the window.
-func (d *DesktopWindow) attach(app *application.App, window *application.WebviewWindow) {
-	d.app, d.window = app, window
-	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
+func desktopWindowOptions(screen *application.Screen) application.WebviewWindowOptions {
+	options := application.WebviewWindowOptions{
+		Title: appName, Width: 1260, Height: 780,
+		MinWidth: 860, MinHeight: 520, URL: "/",
+	}
+	if screen == nil || screen.WorkArea.Width <= 0 || screen.WorkArea.Height <= 0 {
+		return options
+	}
+
+	// Wails reports the work area in logical pixels, excluding the taskbar.
+	const margin = 16
+	area := screen.WorkArea
+	options.Screen = screen
+	options.MinWidth = min(options.MinWidth, area.Width)
+	options.MinHeight = min(options.MinHeight, area.Height)
+	options.Width = max(options.MinWidth, min(options.Width, area.Width-2*margin))
+	options.Height = max(options.MinHeight, min(options.Height, area.Height-2*margin))
+	return options
+}
+
+// ServiceStartup runs after Wails has enumerated displays and before windows are shown.
+func (d *DesktopWindow) ServiceStartup(context.Context, application.ServiceOptions) error {
+	d.app = application.Get()
+	d.window = d.app.Window.NewWithOptions(desktopWindowOptions(d.app.Screen.GetPrimary()))
+	d.window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		event.Cancel()
 		d.pending.Store(true)
 		if d.ready.Load() && d.pending.Swap(false) {
-			window.EmitEvent("redispal:close-requested")
+			d.window.EmitEvent("redispal:close-requested")
 		}
 	})
+	return nil
 }
 
 // ReadyForCloseRequests delivers any request made while the frontend was starting.
